@@ -48,6 +48,12 @@ FUNCTIONS = {
     "cos": "cosf",
     "exp": "expf",
     "log": "logf",
+    "abs": "fabsf",
+    "min": "fminf",
+    "max": "fmaxf",
+    "floor": "floorf",
+    "ceil": "ceilf",
+    "pow": "powf",
 }
 
 
@@ -70,6 +76,14 @@ class Kernel:
     params: list[Field] = dc_field(default_factory=list)  # reused: name+type
     statements: list[tuple[str, str, str, str | None]] = dc_field(default_factory=list)
     entity_name: str = ""  # optional entity selector (first bare kernel param)
+
+
+@dataclass
+class UserFunc:
+    name: str
+    params: list[Field] = dc_field(default_factory=list)  # reused: name+type
+    ret_type: str = "f32"
+    body: str = ""  # single expression over params (+ other funcs/builtins)
 
 
 @dataclass
@@ -97,6 +111,7 @@ class Program:
     entity: Entity | None = None
     entities: list[Entity] = dc_field(default_factory=list)  # all declared (entity == entities[0])
     kernels: list[Kernel] = dc_field(default_factory=list)
+    funcs: list[UserFunc] = dc_field(default_factory=list)
     world: VoxelWorld | None = None
     # Sequence of str ops ("terrain", "sunlight", "mesh all", "update",
     # "render preview") and BuilderOp objects, in source order.
@@ -116,6 +131,7 @@ FIELD_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
 KERNEL_RE = re.compile(r"^kernel\s+(\w+)\s*\((.*?)\)\s*\{$")
 PARAM_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
 STMT_RE = re.compile(r"^(\w+)(?:\[\s*(\w+)\s*\[\s*i\s*\]\s*\]|\[\s*i\s*\])\s*(\+=|-=|\*=|/=|=)\s*(.+)$")
+FUNC_RE = re.compile(r"^func\s+(\w+)\s*\((.*?)\)\s*->\s*(\w+)\s*\{$")
 WORLD_RE = re.compile(r"^world\s+(\w+)\s*\{$")
 BUILD_RE = re.compile(r"^build\s*\{$")
 WORLD_SET_RE = re.compile(r"^(\w+)\s*=\s*(-?\d+)$")
@@ -132,7 +148,7 @@ CANONICAL_BLOCK_IDS = {
     "leaves": 5, "glass": 6, "planks": 7, "sand": 8, "brick": 9, "lamp": 10,
 }
 IDENT_RE = re.compile(r"[A-Za-z_]\w*")
-FORBIDDEN_EXPR_CHARS = set("&~^<>?[]{};\"'`\\")
+FORBIDDEN_EXPR_CHARS = set("[]{};\"'`\\")
 
 
 def parse_params(text: str, lineno: int) -> tuple[list[Field], str]:
@@ -166,10 +182,12 @@ def parse(source: str, origin: str) -> Program:
     entities: list[Entity] = []
     current_entity: Entity | None = None
     kernels: list[Kernel] = []
+    funcs: list[UserFunc] = []
     world: VoxelWorld | None = None
     voxel_ops: list = []
     state = "top"
     current_kernel: Kernel | None = None
+    current_func: UserFunc | None = None
     current_builder: BuilderOp | None = None
 
     for lineno, raw in enumerate(source.splitlines(), start=1):
@@ -197,6 +215,17 @@ def parse(source: str, origin: str) -> Program:
                 kernels.append(current_kernel)
                 state = "kernel"
                 continue
+            m = FUNC_RE.match(line)
+            if m:
+                fparams, fentity = parse_params(m.group(2), lineno)
+                if fentity:
+                    raise StrideError(f"line {lineno}: func may not have an entity selector")
+                if m.group(3) not in C_TYPES:
+                    raise StrideError(f"line {lineno}: unknown type {m.group(3)!r}")
+                current_func = UserFunc(name=m.group(1), params=fparams, ret_type=m.group(3))
+                funcs.append(current_func)
+                state = "func"
+                continue
             m = WORLD_RE.match(line)
             if m:
                 if world is not None:
@@ -208,6 +237,23 @@ def parse(source: str, origin: str) -> Program:
                 state = "build"
                 continue
             raise StrideError(f"line {lineno}: unexpected top-level line {line!r}")
+
+        elif state == "func":
+            if current_func is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            if line == "}":
+                if not current_func.body:
+                    raise StrideError(f"line {lineno}: func {current_func.name} has an empty body (want one expression)")
+                current_func = None
+                state = "top"
+                continue
+            if current_func.body:
+                raise StrideError(f"line {lineno}: func {current_func.name} body must be a single expression")
+            bad = FORBIDDEN_EXPR_CHARS & set(line)
+            if bad:
+                raise StrideError(f"line {lineno}: forbidden character(s) {sorted(bad)} in func body")
+            current_func.body = line
+            continue
 
         elif state == "entity":
             if current_entity is None:
@@ -346,7 +392,7 @@ def parse(source: str, origin: str) -> Program:
             if bad:
                 raise StrideError(
                     f"line {lineno}: forbidden character(s) {sorted(bad)} in expression; "
-                    "kernels may not take addresses, index other elements, or allocate"
+                    "kernels may not index other elements or allocate"
                 )
             current_kernel.statements.append((target, op, expr, sidx))
 
@@ -398,6 +444,8 @@ def parse(source: str, origin: str) -> Program:
                             int(value)
                         except ValueError:
                             raise StrideError(f"{op.kind} builder: option {key} must be an integer, got {value!r}")
+        if funcs:
+            raise StrideError("funcs are not supported in voxel programs (entity mode only)")
         return Program(world=world, voxel_ops=voxel_ops)
 
     if not entities:
@@ -411,6 +459,50 @@ def parse(source: str, origin: str) -> Program:
         if e.name in entities_by_name:
             raise StrideError(f"duplicate entity {e.name!r}")
         entities_by_name[e.name] = e
+    # User functions (v1.14): pure single-expression helpers over their
+    # own parameters; acyclic call graph (recursion banned); fields are
+    # not visible inside funcs.
+    func_by_name: dict[str, UserFunc] = {}
+    for fn in funcs:
+        if fn.name in func_by_name:
+            raise StrideError(f"duplicate func {fn.name!r}")
+        if fn.name in BUILTIN_ARITY:
+            raise StrideError(f"func {fn.name!r} shadows a builtin function")
+        func_by_name[fn.name] = fn
+    func_name_set = set(func_by_name)
+    for fn in funcs:
+        pnames = [p.name for p in fn.params]
+        if len(set(pnames)) != len(pnames):
+            raise StrideError(f"func {fn.name}: duplicate parameter name")
+        pset = set(pnames)
+        for m in IDENT_RE.finditer(fn.body):
+            ident = m.group(0)
+            if fn.body[m.end():].lstrip().startswith("("):
+                if ident in BUILTIN_ARITY:
+                    _check_call_arity(fn.body, m.end(), ident, f"func {fn.name}")
+                elif ident in func_by_name:
+                    _got = len(_split_call_args(fn.body[m.end():].lstrip())[0])
+                    _want = len(func_by_name[ident].params)
+                    if _got != _want:
+                        raise StrideError(f"func {fn.name}: function {ident!r} expects {_want} argument(s), got {_got}")
+                else:
+                    raise StrideError(f"func {fn.name}: unknown function {ident!r}")
+            elif ident not in pset:
+                raise StrideError(f"func {fn.name}: body may reference only its parameters (found {ident!r}); fields are not visible inside funcs")
+    _color = {name: 0 for name in func_by_name}  # 0=white 1=gray 2=black
+    def _dfs_func(name: str) -> None:
+        _color[name] = 1
+        for m in IDENT_RE.finditer(func_by_name[name].body):
+            callee = m.group(0)
+            if callee in func_by_name and func_by_name[name].body[m.end():].lstrip().startswith("("):
+                if _color[callee] == 1:
+                    raise StrideError(f"func {name}: recursive call cycle through {callee!r} (funcs must be acyclic)")
+                if _color[callee] == 0:
+                    _dfs_func(callee)
+        _color[name] = 2
+    for _fname in func_by_name:
+        if _color[_fname] == 0:
+            _dfs_func(_fname)
     for kernel in kernels:
         if kernel.entity_name:
             if kernel.entity_name not in entities_by_name:
@@ -442,11 +534,18 @@ def parse(source: str, origin: str) -> Program:
                         "output field (Jacobi form) so the parallel loop stays provable"
                     )
         for target, _op, expr, _x in kernel.statements:
-            for ident in IDENT_RE.findall(expr):
-                following = expr[expr.index(ident) + len(ident):].lstrip()
-                is_call = following.startswith("(")
-                if is_call:
-                    if ident not in FUNCTIONS:
+            for m in IDENT_RE.finditer(expr):
+                ident = m.group(0)
+                following = expr[m.end():].lstrip()
+                if following.startswith("("):
+                    if ident in BUILTIN_ARITY:
+                        _check_call_arity(expr, m.end(), ident, f"kernel {kernel.name}")
+                    elif ident in func_name_set:
+                        _got = len(_split_call_args(following)[0])
+                        _want = len(func_by_name[ident].params)
+                        if _got != _want:
+                            raise StrideError(f"kernel {kernel.name}: function {ident!r} expects {_want} argument(s), got {_got}")
+                    else:
                         raise StrideError(f"kernel {kernel.name}: unknown function {ident!r}")
                 elif ident not in field_names and ident not in param_names and ident != "i":
                     raise StrideError(f"kernel {kernel.name}: unknown identifier {ident!r}")
@@ -496,7 +595,7 @@ def parse(source: str, origin: str) -> Program:
             if t in used_idents:
                 raise StrideError(f"kernel {kernel.name}: scatter target {t!r} is read by this kernel (would race)")
 
-    return Program(entity=entities[0], entities=entities, kernels=kernels)
+    return Program(entity=entities[0], entities=entities, kernels=kernels, funcs=funcs)
 
 
 # --------------------------------------------------------------------------
@@ -509,7 +608,80 @@ NUM_OR_IDENT_RE = re.compile(
 )
 
 
-def rewrite_expr(expr: str, fields: set[str], params: set[str], prefix: str = "", int_context: bool = False) -> str:
+BUILTIN_ARITY = {
+    "sqrt": 1, "fabs": 1, "abs": 1, "sin": 1, "cos": 1, "exp": 1, "log": 1,
+    "floor": 1, "ceil": 1, "fract": 1, "min": 2, "max": 2, "pow": 2, "clamp": 3,
+}
+
+# Builtins with no direct C name: expanded to expressions before the
+# token rewrite (GLSL has native clamp/fract, so they stay name-mapped).
+_C_EXPR_FNS = {
+    "clamp": lambda a: f"fminf(fmaxf({a[0]}, {a[1]}), {a[2]})",
+    "fract": lambda a: f"({a[0]} - floorf({a[0]}))",
+}
+
+
+def _split_call_args(text: str) -> tuple[list[str], int]:
+    """Split a parenthesized argument list at text[0]=='('.
+    Returns (arg_strings, index just past the closing paren)."""
+    assert text.startswith("(")
+    args: list[str] = []
+    depth = 0
+    cur = ""
+    for j, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+            if depth > 1:
+                cur += ch
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                if cur.strip() or args:
+                    args.append(cur.strip())
+                return args, j + 1
+            cur += ch
+        elif ch == "," and depth == 1:
+            args.append(cur.strip())
+            cur = ""
+        elif depth >= 1:
+            cur += ch
+    raise StrideError("unbalanced parentheses in expression")
+
+
+def _expand_special_calls(expr: str, templates: dict) -> str:
+    """Replace clamp(...)/fract(...) calls with their C templates,
+    expanding nested occurrences first. Args are raw source text; the
+    normal token rewrite processes the result afterwards."""
+    for name, template in templates.items():
+        out = ""
+        i = 0
+        while True:
+            m = re.search(rf"\b{name}\s*\(", expr[i:])
+            if not m:
+                out += expr[i:]
+                break
+            s = i + m.start()
+            e = i + m.end() - 1  # index of '('
+            out += expr[i:s]
+            args, consumed = _split_call_args(expr[e:])
+            args = [_expand_special_calls(a, templates) for a in args]
+            out += template(args)
+            i = e + consumed
+        expr = out
+    return expr
+
+
+def _check_call_arity(expr: str, ident_end: int, ident: str, where: str) -> None:
+    rest = expr[ident_end:].lstrip()
+    if not rest.startswith("("):
+        return
+    args, _ = _split_call_args(rest)
+    want = BUILTIN_ARITY[ident]
+    if len(args) != want:
+        raise StrideError(f"{where}: function {ident!r} expects {want} argument(s), got {len(args)}")
+
+
+def rewrite_expr(expr: str, fields: set[str], params: set[str], prefix: str = "", int_context: bool = False, user_funcs: frozenset[str] = frozenset()) -> str:
     def repl(m: re.Match) -> str:
         if m.group("num") is not None:
             tok = m.group("num")
@@ -519,7 +691,11 @@ def rewrite_expr(expr: str, fields: set[str], params: set[str], prefix: str = ""
         ident = m.group("id")
         rest = expr[m.end():].lstrip()
         if rest.startswith("("):
-            return FUNCTIONS[ident]  # validated during parsing
+            if ident in user_funcs:
+                return f"stride_fn_{ident}"
+            if ident in FUNCTIONS:
+                return FUNCTIONS[ident]  # validated during parsing
+            return ident  # mapped C builtin emitted by the expansion pass
         if ident in fields:
             if m.group("idx"):
                 return f"FLD_{prefix}{ident}(FLD_{prefix}{m.group('idx')}(i))"
@@ -536,6 +712,7 @@ def rewrite_expr(expr: str, fields: set[str], params: set[str], prefix: str = ""
             return "(int64_t)i" if int_context else "(float)i"
         return ident  # scalar parameter
 
+    expr = _expand_special_calls(expr, _C_EXPR_FNS)
     return NUM_OR_IDENT_RE.sub(repl, expr)
 
 
@@ -656,7 +833,8 @@ def gen_kernel(kernel: Kernel, prog: Program, lib_mode: bool = False) -> str:
     stmts: list[str] = []
     for target, op, expr, sidx in kernel.statements:
         rewritten = rewrite_expr(expr, field_set, param_set, prefix,
-                                 field_types[target] in ("i32", "i64", "u32", "u64"))
+                                 field_types[target] in ("i32", "i64", "u32", "u64"),
+                                 {f.name for f in prog.funcs})
         dst = f"FLD_{prefix}{sidx}(i)" if sidx else "i"
         if op == "=":
             stmt = f"FLD_{prefix}{target}({dst}) = {rewritten};"
@@ -719,7 +897,8 @@ GLSL_IFMT = {"f32": "GL_R32F", "i32": "GL_R32I", "u32": "GL_R32UI"}
 GLSL_FMT = {"f32": "GL_RED", "i32": "GL_RED_INTEGER", "u32": "GL_RED_INTEGER"}
 GLSL_GTYPE = {"f32": "GL_FLOAT", "i32": "GL_INT", "u32": "GL_UNSIGNED_INT"}
 GLSL_CTYPE = {"f32": "float", "i32": "int", "u32": "uint"}
-GLSL_FN = {"sqrt": "sqrt", "fabs": "abs", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log"}
+GLSL_FN = {"sqrt": "sqrt", "fabs": "abs", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log", "abs": "abs", "min": "min", "max": "max",
+    "clamp": "clamp", "fract": "fract", "floor": "floor", "ceil": "ceil", "pow": "pow"}
 GLSL_ZERO = {"f32": "0.0", "i32": "0", "u32": "0u"}
 GLSL_UNIFORM_FN = {"f32": "glUniform1f", "i32": "glUniform1i", "u32": "glUniform1ui"}
 
@@ -776,14 +955,16 @@ def glsl_num(tok: str, float_only: bool) -> str:
     return core
 
 
-def rewrite_expr_glsl(expr: str, fields: set[str], params: set[str], float_only: bool) -> str:
+def rewrite_expr_glsl(expr: str, fields: set[str], params: set[str], float_only: bool, user_funcs: frozenset[str] = frozenset()) -> str:
     def repl(m: re.Match) -> str:
         if m.group("num") is not None:
             return glsl_num(m.group("num"), float_only)
         ident = m.group("id")
         rest = expr[m.end():].lstrip()
         if rest.startswith("("):
-            return GLSL_FN[ident]
+            if ident in user_funcs:
+                return f"stride_fn_{ident}"
+            return GLSL_FN[ident]  # validated during parsing
         if ident in fields:
             if m.group("idx"):
                 return f"rd_{ident}(int(rd_{m.group('idx')}(i)))"  # u32 index -> int param
@@ -833,6 +1014,27 @@ def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
             f"{GLSL_CTYPE[f.type]} rd_{f.name}(int j) "
             f"{{ return texelFetch(u_{f.name}, ivec2(j % u_W, j / u_W), 0).r; }}"
         )
+    _func_by_name = {f.name: f for f in prog.funcs}
+    _used_funcs: list[UserFunc] = []
+    _seen_funcs: set[str] = set()
+    def _visit_func(fname: str) -> None:
+        if fname in _seen_funcs or fname not in _func_by_name:
+            return
+        _seen_funcs.add(fname)
+        _fn = _func_by_name[fname]
+        for _m in IDENT_RE.finditer(_fn.body):
+            if _fn.body[_m.end():].lstrip().startswith("("):
+                _visit_func(_m.group(0))
+        _used_funcs.append(_fn)
+    for _t, _o, _e, _x in kernel.statements:
+        for _m in IDENT_RE.finditer(_e):
+            if _e[_m.end():].lstrip().startswith("("):
+                _visit_func(_m.group(0))
+    for _fn in _used_funcs:
+        _sig = ", ".join(f"{GLSL_CTYPE[p.type]} {p.name}" for p in _fn.params)
+        _fonly = _fn.ret_type == "f32" and all(p.type == "f32" for p in _fn.params)
+        _body = rewrite_expr_glsl(_fn.body, set(), {p.name for p in _fn.params}, _fonly, set(_func_by_name))
+        gl.append(f"{GLSL_CTYPE[_fn.ret_type]} stride_fn_{_fn.name}({_sig}) {{ return {_body}; }}")
     gl.append("void main() {")
     gl.append("    int i = gl_VertexID;")
     gl.append("    if (i < u_lo || i >= u_hi) {")
@@ -841,7 +1043,7 @@ def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
     gl.append("        return;")
     gl.append("    }")
     for target, op, expr, _x in kernel.statements:
-        e = rewrite_expr_glsl(expr, field_set, param_set, float_only)
+        e = rewrite_expr_glsl(expr, field_set, param_set, float_only, {f.name for f in prog.funcs})
         if op == "=":
             gl.append(f"    o_{target} = {e};")
         else:
@@ -1191,6 +1393,25 @@ def gen_voxel_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_w
     return "\n".join(lines) + "\n"
 
 
+def gen_user_funcs_c(prog: Program) -> list[str]:
+    """C definitions for user functions (prototypes first, so call
+    order is free). Bodies are pure single expressions over params."""
+    if not prog.funcs:
+        return []
+    names = {f.name for f in prog.funcs}
+    out = ["/* user functions (v1.14): pure helpers over their params */"]
+    for fn in prog.funcs:
+        sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in fn.params)
+        out.append(f"static {C_TYPES[fn.ret_type]} stride_fn_{fn.name}({sig});")
+    for fn in prog.funcs:
+        sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in fn.params)
+        body = rewrite_expr(fn.body, set(), {p.name for p in fn.params}, "",
+                            fn.ret_type in ("i32", "i64", "u32", "u64"), names)
+        out.append(f"static {C_TYPES[fn.ret_type]} stride_fn_{fn.name}({sig}) {{ return {body}; }}")
+    out.append("")
+    return out
+
+
 def gen_validate(kernel: Kernel, prog: Program) -> str:
     """Runtime index validation for indirect kernels (v1.12).
 
@@ -1517,6 +1738,7 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         if kernel_needs_validate(kernel):
             lines.append(gen_validate(kernel, prog))
             lines.append("")
+    lines.extend(gen_user_funcs_c(prog))
     for kernel in prog.kernels:
         if gpu_eligible(prog, kernel):
             lines.append(gen_gpu_exec(kernel, prog))

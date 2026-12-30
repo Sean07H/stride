@@ -29,12 +29,12 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S1. Harden & organize — done at ~27%
 
-- [ ] `git init` + initial commit; .gitignore for binaries/build dirs
-- [ ] In-tree test suite: checksum battery (particles, stencil, multi,
+- [x] `git init` + initial commit; .gitignore for binaries/build dirs
+- [x] In-tree test suite: checksum battery (particles, stencil, multi,
       gather, scatter, voxel, physics) as runnable pass/fail script(s)
-- [ ] Checker-rejection battery (9 cases from v1.12) as compile-fail tests
-- [ ] Runtime-abort tests (duplicate scatter index, out-of-range gather)
-- [ ] Fix `(float)i` rewrite for integer contexts (identity-seed
+- [x] Checker-rejection battery (9 cases from v1.12) as compile-fail tests
+- [x] Runtime-abort tests (duplicate scatter index, out-of-range gather)
+- [x] Fix `(float)i` rewrite for integer contexts (identity-seed
       `perm[i] = i` exact only below 2^24 elements today)
 - [x] README accuracy pass (limits paragraph corrected 2026-12-29)
 
@@ -54,17 +54,17 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S3. Kernel expressiveness — done at ~58%
 
-- [ ] Masked/select execution in expressions (same-i condition only;
+- [x] Masked/select execution in expressions (same-i condition only;
       compiles to masked SIMD / blend); checker proves safety
-- [ ] Conditional statement form (per-element if) lowering to masked
+- [x] Conditional statement form (per-element if) lowering to masked
       select; design decision documented
-- [ ] User functions: language-level helpers, inlined at call sites,
+- [x] User functions: language-level helpers, inlined at call sites,
       recursion banned, purity enforced by checker
-- [ ] Expanded math builtins (min/max/clamp/lerp/fract/floor/ceil/pow)
+- [x] Expanded math builtins (min/max/clamp/lerp/fract/floor/ceil/pow)
       with CPU + GLSL mappings
-- [ ] Integer ops audit (`%` exists; shifts currently `<`-forbidden — decide)
-- [ ] GPU parity: GLSL for new forms + documented fallback rules
-- [ ] Tests: new-form kernels verified vs hand-written C references;
+- [x] Integer ops audit (`%` exists; shifts currently `<`-forbidden — decide)
+- [x] GPU parity: GLSL for new forms + documented fallback rules
+- [x] Tests: new-form kernels verified vs hand-written C references;
       twins/stencil/gather/scatter regress clean
 
 ## S4. Dynamic entities & data — done at ~66%
@@ -163,6 +163,15 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S3 complete: ternary select + comparisons/bitwise/shifts,
+  expanded builtins (min/max/abs/floor/ceil/pow/clamp/fract, arity-checked),
+  pure user funcs (acyclic, params-only) in C + GLSL; suite 42/42.
+  **S3 done → overall 58%.** Next: S4 dynamic entities & data.
+
+- 2026-12-29 — S1 complete: in-tree suite `tests/run_tests.py` (31 cases,
+  ~15 s), `(float)i` int-context fix (20M identity-scatter proof), git init
+  + initial commit. **S1+S2 done → overall 45%.** Next: S3 expressiveness.
 
 - 2026-12-29 — S2 complete: graphics embedding demo (`examples/lib_demo_gl.c` +
   `runtime/stride_runtime.h` window/input/stepper; headless Xvfb run clean).

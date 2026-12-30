@@ -888,6 +888,33 @@ rendering). Generated API (header written beside the archive):
   game-creation language, with checklists and completion
   percentages, lives in `PLAN.md`.
 
+## v1.14 — Expressiveness: select, builtins, user functions
+
+Kernels can now express per-element conditions and reusable
+pure helpers (PLAN.md S3):
+
+- Comparisons + ternary select: `x[i] > 0.0 ? x[i] : 0.0 - x[i]`.
+  Conditions are same-element expressions only (fields/params/
+  funcs at `i`), so the parallel proof is unchanged. Bitwise
+  and shift operators are available as pure same-element ops too
+  (shift counts and division by zero are the programmer's
+  responsibility, as with `%`). Ternary select is the
+  conditional form for now; statement-level `if` is deferred.
+- Builtins: min/max/abs/floor/ceil/pow map directly; clamp and
+  fract expand to expressions on the C path (native in GLSL).
+  Arities are checker-enforced. Builtins are float-oriented:
+  integer arguments promote on the C path.
+- User functions: top-level `func name(a: f32) -> f32 { <one
+  expression> }`. Bodies see only their parameters (plus other
+  funcs/builtins) -- no fields, no `i`; the call graph must be
+  acyclic (recursion is a checker error). Emitted as static C
+  functions (prototypes first) and as GLSL functions on the
+  GPU path.
+- Verified in `tests/run_tests.py`: select/abs and clamp twins
+  bit-exact (CPU + GPU), builtins vs a C reference program,
+  funcs vs inlined twins bit-exact, shift/bitwise packing twin,
+  recursion/field-leak/arity rejections.
+
 ## Files
 
 | Path | What it is |

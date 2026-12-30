@@ -293,6 +293,187 @@ p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src_of("minecraft.str
         "--lib", "-o", str(BUILD / "x.a")], cwd=ROOT)
 check("--lib voxel rejected", p.returncode == 1 and "--lib is for entity programs" in p.stderr)
 
+# ---------------------------------------------------------- S3 expressiveness
+print("== S3: select expressions, builtins, user functions ==")
+S3_ENT = """entity Node count = 100000 {
+    val: f32
+    out: f32
+    cl: f32
+}
+"""
+s3a = S3_ENT + """kernel a1() {
+    out[i] = val[i] > 0.0 ? val[i] : 0.0 - val[i]
+}
+kernel a2() {
+    cl[i] = clamp(val[i], 0.0 - 0.5, 0.5)
+}
+"""
+s3b = S3_ENT + """kernel a1() {
+    out[i] = fabs(val[i])
+}
+kernel a2() {
+    cl[i] = val[i] < 0.0 - 0.5 ? 0.0 - 0.5 : (val[i] > 0.5 ? 0.5 : val[i])
+}
+"""
+ca = fmt(runj(build(write_src("s3a.stride", s3a), "s3a"))["checksum"])
+cb = fmt(runj(build(write_src("s3b.stride", s3b), "s3b"))["checksum"])
+check("ternary abs + clamp builtin == fabs/ternary twin", ca == cb, f"{ca} vs {cb}")
+cg = fmt(runj(build(write_src("s3a.stride", s3a), "s3a_gpu", "--gpu-compute"))["checksum"])
+check("select/clamp GPU == CPU", ca == cg, f"{cg}")
+
+BUILTINS_STRIDE = """entity Node count = 100000 {
+    val: f32
+    fl: f32
+    ce: f32
+    mn: f32
+    mx: f32
+    pw: f32
+    fr: f32
+    ab: f32
+}
+kernel k1() {
+    fl[i] = floor(val[i])
+    ce[i] = ceil(val[i])
+    mn[i] = min(val[i], 0.25)
+    mx[i] = max(val[i], 0.0 - 0.25)
+}
+kernel k2() {
+    pw[i] = pow(fabs(val[i]), 1.5)
+    fr[i] = fract(val[i])
+    ab[i] = abs(val[i])
+}
+"""
+BUILTINS_REF_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+static uint32_t rnd_u32(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
+    x *= 0x846ca68bu; x ^= x >> 16; return x;
+}
+int main(void) {
+    double checksum = 0.0;
+    for (size_t i = 0; i < 100000; i++) {
+        uint32_t h = rnd_u32((uint32_t)i * 2654435761u ^ 2654435761u);
+        float v = (float)(((h >> 8) * (1.0 / 16777216.0)) * 2.0 - 1.0);
+        float fl = floorf(v), ce = ceilf(v);
+        float mn = fminf(v, 0.25f), mx = fmaxf(v, -0.25f);
+        float pw = powf(fabsf(v), 1.5f);
+        float fr = v - floorf(v);
+        float ab = fabsf(v);
+        checksum += (double)v + (double)fl + (double)ce + (double)mn
+                  + (double)mx + (double)pw + (double)fr + (double)ab;
+    }
+    printf("{\"checksum\":%.9g}\n", checksum);
+    return 0;
+}
+"""
+bs = fmt(runj(build(write_src("builtins.stride", BUILTINS_STRIDE), "builtins"))["checksum"])
+ref_c = write_src("builtins_ref.c", BUILTINS_REF_C)
+p = sh(["gcc", "-O3", "-march=native", "-std=c11", str(ref_c), "-o", str(BUILD / "builtins_ref"), "-lm"])
+check("builtins C reference builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    br = fmt(runj(BUILD / "builtins_ref")["checksum"])
+    check("builtins == C reference (floor/ceil/min/max/pow/fract/abs)", bs == br, f"{bs} vs {br}")
+
+FUNCS_MAIN = """entity Node count = 100000 {
+    val: f32
+    out: f32
+}
+
+func clamp01(x: f32) -> f32 {
+    x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x)
+}
+
+func scaled(x: f32, k: f32) -> f32 {
+    clamp01(x * k) * 2.0
+}
+
+kernel k1() {
+    out[i] = scaled(val[i], 1.5)
+}
+"""
+FUNCS_TWIN = """entity Node count = 100000 {
+    val: f32
+    out: f32
+}
+kernel k1() {
+    out[i] = (val[i] * 1.5 < 0.0 ? 0.0 : (val[i] * 1.5 > 1.0 ? 1.0 : val[i] * 1.5)) * 2.0
+}
+"""
+fa = fmt(runj(build(write_src("funcs.stride", FUNCS_MAIN), "funcs"))["checksum"])
+fb = fmt(runj(build(write_src("funcs_twin.stride", FUNCS_TWIN), "funcs_twin"))["checksum"])
+check("user funcs == inlined twin", fa == fb, f"{fa} vs {fb}")
+fg = fmt(runj(build(write_src("funcs.stride", FUNCS_MAIN), "funcs_gpu", "--gpu-compute"))["checksum"])
+check("user funcs GPU == CPU", fa == fg, f"{fg}")
+
+PACK_ENT = """entity Node count = 100000 {
+    life: i32
+    packed: i32
+}
+"""
+pack_a = PACK_ENT + """kernel k1() {
+    packed[i] = (life[i] << 2) | (life[i] & 3)
+}
+"""
+pack_b = PACK_ENT + """kernel k1() {
+    packed[i] = life[i] * 4 + (life[i] - (life[i] / 4) * 4)
+}
+"""
+pa = fmt(runj(build(write_src("pack.stride", pack_a), "pack"))["checksum"])
+pb = fmt(runj(build(write_src("pack_twin.stride", pack_b), "pack_twin"))["checksum"])
+check("shift/bitwise == arithmetic twin", pa == pb, f"{pa} vs {pb}")
+
+S3_REJECTIONS = {
+    "recursion": ("""entity Node count = 10 {
+    val: f32
+    out: f32
+}
+func loopy(x: f32) -> f32 {
+    loopy(x)
+}
+kernel k1() {
+    out[i] = loopy(val[i])
+}
+""", "recursive call cycle"),
+    "fieldref": ("""entity Node count = 10 {
+    val: f32
+    out: f32
+}
+func bad(x: f32) -> f32 {
+    x + val
+}
+kernel k1() {
+    out[i] = bad(val[i])
+}
+""", "may reference only its parameters"),
+    "arity_min": ("""entity Node count = 10 {
+    val: f32
+    out: f32
+}
+kernel k1() {
+    out[i] = min(val[i])
+}
+""", "expects 2 argument"),
+    "arity_func": ("""entity Node count = 10 {
+    val: f32
+    out: f32
+}
+func one(x: f32) -> f32 {
+    x
+}
+kernel k1() {
+    out[i] = one(val[i], val[i])
+}
+""", "expects 1 argument"),
+}
+for name, (text, needle) in S3_REJECTIONS.items():
+    src = write_src(f"s3rej_{name}.stride", text)
+    p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src),
+            "-o", str(BUILD / "rej_y")], cwd=ROOT)
+    check(f"reject {name}", p.returncode != 0 and needle in p.stderr,
+          p.stderr.strip()[:160])
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):
