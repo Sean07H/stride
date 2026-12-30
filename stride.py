@@ -940,11 +940,35 @@ def kernel_field_access(kernel: Kernel, ent: Entity) -> tuple[list[Field], list[
     return reads, writes
 
 
+def scatter_gather_info(prog: Program, kernel: Kernel) -> str | None:
+    """Index field name when `kernel` is a single plain-assignment
+    scatter whose index field no kernel writes -- the GPU-lowerable
+    form (S8): the validator proves the bijection, the CPU inverts
+    it once per generation, and the TF shader gathers at inv[j].
+    Multi-statement / accumulate scatters stay CPU-only."""
+    if len(kernel.statements) != 1:
+        return None
+    _t, op, _e, sidx = kernel.statements[0]
+    if not sidx or op != "=":
+        return None
+    ent = kernel_entity(prog, kernel)
+    for kk in prog.kernels:
+        if kernel_entity(prog, kk).name != ent.name:
+            continue
+        for t, _o, _e2, _x in kk.statements:
+            if t == sidx:
+                return None
+    idx_field = next((f for f in ent.fields if f.name == sidx), None)
+    if idx_field is None or idx_field.type not in ("i32", "u32"):
+        return None
+    return sidx
+
+
 def gpu_eligible(prog: Program, kernel: Kernel) -> bool:
     if any(re.search(r"\braycast_dist\s*\(", e) for _t, _o, e, _x in kernel.statements):
         return False  # grid hook is a host/CPU facility (weak symbol)
-    if kernel_has_scatter(kernel):
-        return False  # transform feedback writes positionally; it cannot scatter
+    if kernel_has_scatter(kernel) and scatter_gather_info(prog, kernel) is None:
+        return False  # TF writes positionally; only the gather-lowered form runs
     ent = kernel_entity(prog, kernel)
     reads, writes = kernel_field_access(kernel, ent)
     if any(f.type not in GPU_TYPES for f in reads + writes):
@@ -990,7 +1014,7 @@ def rewrite_expr_glsl(expr: str, fields: set[str], params: set[str], float_only:
     return NUM_OR_IDENT_RE.sub(repl, expr)
 
 
-def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
+def gen_glsl_kernel(kernel: Kernel, prog: Program, sg_index: str | None = None) -> str:
     ent = kernel_entity(prog, kernel)
     reads, writes = kernel_field_access(kernel, ent)
     read_names = {f.name for f in reads}
@@ -1026,6 +1050,9 @@ def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
             f"{GLSL_CTYPE[f.type]} rd_{f.name}(int j) "
             f"{{ return texelFetch(u_{f.name}, ivec2(j % u_W, j / u_W), 0).r; }}"
         )
+    if sg_index is not None:
+        gl.append("uniform highp usampler2D u_inv;")
+        gl.append("int rd_inv(int j) { return int(texelFetch(u_inv, ivec2(j % u_W, j / u_W), 0).r); }")
     _func_by_name = {f.name: f for f in prog.funcs}
     _used_funcs: list[UserFunc] = []
     _seen_funcs: set[str] = set()
@@ -1054,6 +1081,8 @@ def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
         gl.append(f"        o_{f.name} = rd_{f.name}(i);")
     gl.append("        return;")
     gl.append("    }")
+    if sg_index is not None:
+        gl.append("    i = rd_inv(i);  /* scatter lowered to gather: source index */")
     for target, op, expr, _x in kernel.statements:
         e = rewrite_expr_glsl(expr, field_set, param_set, float_only, {f.name for f in prog.funcs})
         if op == "=":
@@ -1177,12 +1206,13 @@ def gen_gpu_exec(kernel: Kernel, prog: Program) -> str:
     ent = kernel_entity(prog, kernel)
     reads, writes = kernel_field_access(kernel, ent)
     read_names = {f.name for f in reads}
-    halo = kernel_halo(kernel)
+    sg = scatter_gather_info(prog, kernel)
+    halo = 0 if sg else kernel_halo(kernel)
     signature = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in kernel.params)
     vary = ", ".join(f'"o_{f.name}"' for f in writes)
     out: list[str] = []
     out.append("#ifdef STRIDE_GPU_COMPUTE")
-    out.append(f"static const char STRIDE_GPU_SRC_{kernel.name}[] = {json.dumps(gen_glsl_kernel(kernel, prog))};")
+    out.append(f"static const char STRIDE_GPU_SRC_{kernel.name}[] = {json.dumps(gen_glsl_kernel(kernel, prog, sg))};")
     out.append(f"static int gpu_exec_{kernel.name}({signature}) {{")
     out.append("    static GLuint prog = 0;")
     for f in writes:
@@ -1191,6 +1221,19 @@ def gen_gpu_exec(kernel: Kernel, prog: Program) -> str:
     out.append(f"    size_t count = g_{ent.name}_count;")
     out.append("    if (count == 0) return 1;")
     out.append("    if (count > 0x7fffffffu) return 0;")
+    if sg is not None:
+        _pfx = ent.name + "_"
+        out.append(f"    gen_validate_{kernel.name}();  /* bijection proof before inverting */")
+        out.append(f"    static StrideGpuTex inv_tex;")
+        out.append(f"    static uint32_t *inv_buf = 0;")
+        out.append(f"    static size_t inv_cap = 0, inv_n = 0;")
+        out.append(f"    static uint64_t inv_gen = 0;")
+        out.append(f"    if (inv_gen != g_stride_gen_{ent.name}_{sg} || inv_n != count) {{")
+        out.append(f"        if (count > inv_cap) {{ uint32_t *nb = (uint32_t *)realloc(inv_buf, count * sizeof(uint32_t)); if (!nb) return 0; inv_buf = nb; inv_cap = count; }}")
+        out.append(f"        for (size_t i = 0; i < count; i++) inv_buf[(size_t)FLD_G_{_pfx}{sg}(i)] = (uint32_t)i;")
+        out.append(f"        if (!stride_gpu_tex_upload(&inv_tex, count, {GLSL_IFMT['u32']}, {GLSL_FMT['u32']}, {GLSL_GTYPE['u32']}, inv_buf)) return 0;")
+        out.append(f"        inv_gen = g_stride_gen_{ent.name}_{sg}; inv_n = count;")
+        out.append(f"    }}")
     out.append("    if (prog == (GLuint)-1) return 0;  /* compile failed before: stay on CPU */")
     out.append("    if (!prog) {")
     out.append(f"        static const char *vary[] = {{{vary}}};")
@@ -1211,6 +1254,11 @@ def gen_gpu_exec(kernel: Kernel, prog: Program) -> str:
     out.append("        ocap = WH;")
     out.append("    }")
     out.append("    glUseProgram(prog);")
+    if sg is not None:
+        _unit = len(tex_fields)
+        out.append(f"    glActiveTexture(GL_TEXTURE0 + {_unit});")
+        out.append(f"    glBindTexture(GL_TEXTURE_2D, inv_tex.tex);")
+        out.append(f'    glUniform1i(stride_gpu_uniform(prog, "u_inv"), {_unit});')
     for unit, f in enumerate(tex_fields):
         out.append(f"    glActiveTexture(GL_TEXTURE0 + {unit});")
         out.append(f"    glBindTexture(GL_TEXTURE_2D, gpu_tex_{ent.name}_{f.name}.tex);")
@@ -1470,6 +1518,12 @@ def gen_validate(kernel: Kernel, prog: Program) -> str:
     ent = kernel_entity(prog, kernel)
     prefix = ent.name + "_"
     cn = f"g_{ent.name}_count"
+    # Fields written by any kernel on this entity are never cached
+    # (their generation cannot be tracked soundly); all other index
+    # fields validate once per generation (S8).
+    written_names = {t for kk in prog.kernels
+                     if kernel_entity(prog, kk).name == ent.name
+                     for t, _o, _e, _x in kk.statements}
     gather_idx: list[str] = []
     for _t, _o, e, _x in kernel.statements:
         for _s, p in re.findall(r"(\w+)\s*\[\s*(\w+)\s*\[\s*i\s*\]\s*\]", e):
@@ -1484,7 +1538,11 @@ def gen_validate(kernel: Kernel, prog: Program) -> str:
     out.append("       injectivity; gather requires range. The parallel loop")
     out.append("       is only provably race-free because this check passes. */")
     for x in gather_idx:
+        _cache = x not in written_names
         out.append("    {")
+        if _cache:
+            out.append(f"        if (g_stride_vgen_{prefix}{x} == g_stride_gen_{prefix}{x}) {{}} else {{")
+        out.append("        g_stride_validation_scans++;")
         out.append("        size_t nbad = 0;")
         out.append(f"        for (size_t i = 0; i < {cn}; i++) {{")
         out.append(f"            int64_t v = (int64_t)FLD_G_{prefix}{x}(i);  /* global form: no kernel-local pointer here */")
@@ -1493,9 +1551,15 @@ def gen_validate(kernel: Kernel, prog: Program) -> str:
         out.append("                nbad++; }")
         out.append("        }")
         out.append(f"        if (nbad) {{ fprintf(stderr, \"[stride] kernel {kernel.name}: %zu bad gather indices; aborting\\n\", nbad); exit(1); }}")
+        if _cache:
+            out.append(f"        g_stride_vgen_{prefix}{x} = g_stride_gen_{prefix}{x}; }}")
         out.append("    }")
     for x in scatter_idx:
+        _cache = x not in written_names
         out.append("    {")
+        if _cache:
+            out.append(f"        if (g_stride_vgen_{prefix}{x} == g_stride_gen_{prefix}{x}) {{}} else {{")
+        out.append("        g_stride_validation_scans++;")
         out.append(f"        uint8_t *seen = calloc({cn} ? {cn} : 1, 1);")
         out.append("        if (!seen) exit(1);")
         out.append("        size_t nbad = 0;")
@@ -1511,6 +1575,8 @@ def gen_validate(kernel: Kernel, prog: Program) -> str:
         out.append("        }")
         out.append("        free(seen);")
         out.append(f"        if (nbad) {{ fprintf(stderr, \"[stride] kernel {kernel.name}: scatter index field '{x}' not injective/in-range (%zu bad); aborting\\n\", nbad); exit(1); }}")
+        if _cache:
+            out.append(f"        g_stride_vgen_{prefix}{x} = g_stride_gen_{prefix}{x}; }}")
         out.append("    }")
     out.append("}")
     return "\n".join(out)
@@ -1559,6 +1625,7 @@ def gen_save_load(ent: Entity, lib_mode: bool) -> list[str]:
         lines.append(f'      if (n && fread(tmp, sizeof({ct}), (size_t)n, f) != (size_t)n) {{ free(tmp); fclose(f); return -8; }}')
         lines.append(f'      for (uint64_t i = 0; i < n; i++) {{ FLD_G_{name}_{fld.name}(i) = tmp[i]; }} free(tmp); }}')
     lines.append(f'    g_{name}_count = (size_t)n;')
+    lines.append('    stride_bump_all_gens();')
     lines.append('    fclose(f);')
     lines.append('    return 0;')
     lines.append("}")
@@ -1617,7 +1684,7 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
     for ent in ents:
         prefix = ent.name + "_"
         out.append(f"size_t stride_{ent.name}_count(void) {{ return g_{ent.name}_count; }}")
-        out.append(f"void stride_{ent.name}_set_count(size_t n) {{ g_{ent.name}_count = n <= g_{ent.name}_capacity ? n : g_{ent.name}_capacity; }}")
+        out.append(f"void stride_{ent.name}_set_count(size_t n) {{ g_{ent.name}_count = n <= g_{ent.name}_capacity ? n : g_{ent.name}_capacity; stride_bump_all_gens(); }}")
         for f in ent.fields:
             ct = C_TYPES[f.type]
             out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void) {{")
@@ -1628,9 +1695,10 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
             out.append("#endif")
             out.append("}")
             out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i) {{ return FLD_G_{prefix}{f.name}(i); }}")
-            out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v) {{ FLD_G_{prefix}{f.name}(i) = v; }}")
+            out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v) {{ FLD_G_{prefix}{f.name}(i) = v; g_stride_gen_{ent.name}_{f.name}++; }}")
         out.append(f"size_t stride_{ent.name}_spawn(void) {{")
         out.append(f"    if (g_{ent.name}_count >= g_{ent.name}_capacity) return (size_t)-1;")
+        out.append(f"    stride_bump_all_gens();")
         out.append(f"    return g_{ent.name}_count++;")
         out.append("}")
         out.append(f"long long stride_{ent.name}_remove(size_t idx) {{")
@@ -1639,6 +1707,7 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
         for f in ent.fields:
             out.append(f"    FLD_G_{prefix}{f.name}(idx) = FLD_G_{prefix}{f.name}(last);")
         out.append(f"    g_{ent.name}_count = last;")
+        out.append(f"    stride_bump_all_gens();")
         out.append(f"    return (long long)last;  /* index of element moved into idx */")
         out.append("}")
         out.append("")
@@ -1670,6 +1739,8 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
     for k in prog.kernels:
         out.append(f"    g_stride_stats_{k.name}_last_ms = 0.0; g_stride_stats_{k.name}_total_ms = 0.0; g_stride_stats_{k.name}_calls = 0;")
     out.append("}")
+    out.append("long long stride_validation_scans(void) { return (long long)g_stride_validation_scans; }")
+    out.append("void stride_invalidate_validations(void) { stride_bump_all_gens(); }")
     out.append("")
     return out
 
@@ -1702,6 +1773,8 @@ def gen_lib_header(prog: Program, stem: str) -> str:
             out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i);")
             out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v);")
     out.append("void stride_stats_reset(void);")
+    out.append("long long stride_validation_scans(void);")
+    out.append("void stride_invalidate_validations(void);  /* after direct _data() writes */")
     for k in prog.kernels:
         sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in k.params)
         out.append(f"void kernel_{k.name}({sig});")
@@ -1757,6 +1830,9 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         hot_names = {f.name for f in hot_fields}
         lines.append(f"static size_t g_{ent.name}_count = {ent.count}ULL;")
         lines.append(f"static size_t g_{ent.name}_capacity = {(ent.capacity or ent.count)}ULL;")
+        for f in ent.fields:
+            lines.append(f"static uint64_t g_stride_gen_{ent.name}_{f.name} = 1;  /* validation caching (S8) */")
+            lines.append(f"static uint64_t g_stride_vgen_{ent.name}_{f.name} = 0;")
         for f in ent.fields:
             lines.append(f"static {C_TYPES[f.type]} *restrict g_{prefix}{f.name};")
         if hot_fields:
@@ -1849,6 +1925,13 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
                     reads_e.add(p)
         index_only[ent.name] = {f.name for f in ent.fields
                                 if f.name in reads_e and f.type in ("i32", "u32") and f.name not in targets_e}
+    lines.append("static uint64_t g_stride_validation_scans;")
+    lines.append("static void stride_bump_all_gens(void) {")
+    for ent in ents:
+        for f in ent.fields:
+            lines.append(f"    g_stride_gen_{ent.name}_{f.name}++;")
+    lines.append("}")
+    lines.append("")
     # ---- init_all (per entity, same deterministic rule) ----
     lines.append(("void stride_init_all(void) {" if lib_mode else "static void init_all(void) {"))
     for ent in ents:
@@ -1876,6 +1959,7 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
             else:
                 lines.append(f"        g_{prefix}{f.name}[i] = {rhs};")
             lines.append("    }")
+    lines.append("    stride_bump_all_gens();")
     lines.append("}")
     lines.append("")
 
@@ -1986,6 +2070,7 @@ class Variant:
     threads: int = 0               # 0 = OpenMP default (entity programs)
     tile: int = 0                  # cache-blocking tile (elements); 0 = untiled
     gpu_compute: bool = False      # GPU offload of entity kernels (ES transform feedback)
+    fast_math: bool = False        # -ffast-math (opt-in; may break bit-exactness)
 
     def label(self) -> str:
         base = f"p{int(self.parallel)}_s{int(self.simd)}_u{self.unroll}"
@@ -2021,6 +2106,8 @@ class Variant:
 
     def compiler_flags(self) -> list[str]:
         flags = [f"-march={self.march}", "-mtune=native"]
+        if self.fast_math:
+            flags.append("-ffast-math")
         if self.unroll:
             flags += [
                 "-funroll-loops",
@@ -2316,6 +2403,7 @@ def main(argv: list[str]) -> int:
     c.add_argument("--cc", default=os.environ.get("CC", "gcc"))
     c.add_argument("--tune", action="store_true", help="autotune build variants")
     c.add_argument("--pgo", action="store_true", help="profile-guided build: instrumented run, then optimized rebuild")
+    c.add_argument("--fast-math", action="store_true", help="add -ffast-math (opt-in: can change FP results; huge wins on select-heavy kernels)")
     c.add_argument("--tune-count", type=int, default=1_000_000)
     c.add_argument("--tune-iters", type=int, default=20)
     c.add_argument("--tune-reps", type=int, default=5, help="repetitions per variant for --tune on voxel programs")
@@ -2391,6 +2479,7 @@ def main(argv: list[str]) -> int:
                 threads=args.threads,
                 tile=args.tile,
                 gpu_compute=args.gpu_compute,
+                fast_math=args.fast_math,
             )
             compile_lib(c_path, out_path, lib_variant, args.cc)
             header_path = out_path.with_suffix(".h") if out_path.suffix == ".a" else out_path.with_name(out_path.name + ".h")
@@ -2414,6 +2503,7 @@ def main(argv: list[str]) -> int:
                 threads=args.threads,
                 tile=args.tile,
                 gpu_compute=args.gpu_compute,
+                fast_math=args.fast_math,
             )
             if args.pgo:
                 compile_c_pgo(c_path, out_path, variant, args.cc, gpu_libs)

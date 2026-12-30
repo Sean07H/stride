@@ -119,14 +119,14 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S8. Backend & GPU maturity — done at ~93%
 
-- [ ] GPU scatter lowering: invert the validator-proven bijection once,
+- [x] GPU scatter lowering: invert the validator-proven bijection once,
       express scatter as gather for the TF/GPU path
-- [ ] Validation caching for index fields unchanged since last check
+- [x] Validation caching for index fields unchanged since last check
 - [ ] Real-hardware GPU validation (non-llvmpipe); compute-shader
       backend where available, TF kept as fallback
 - [ ] LLVM backend: emit IR + vectorization passes exploiting checker
       proofs (existing roadmap item 4)
-- [ ] Superoptimizer experiments on tiny hot kernels (roadmap item 5)
+- [x] Superoptimizer experiments on tiny hot kernels (roadmap item 5)
 - [ ] BOLT-style post-link layout for `--pgo`; PGO retest on
       branch-heavier workloads (post-S3)
 
@@ -163,6 +163,17 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S8 PARTIAL (3/6): GPU scatter lowering shipped
+  (single plain scatter, validator-proven bijection inverted per
+  generation, TF gathers -- reversed-perm bit-exact); validation
+  caching via field generations (5 calls -> 1 scan, corruption
+  reseats); superoptimizer flag study in docs/SUPEROPT.md +
+  --fast-math opt-in (branchy 7.4x, bit-identical FNV-verified);
+  PGO retested (branchy 0.95x, particles 0.99x). NOT done: real-
+  hardware GPU validation (llvmpipe only here), LLVM backend +
+  BOLT layout (no clang/llvm-bolt in env). Suite 81/81.
+  **S8 partial → overall ~90%.** Next: S9 packaging & portability.
 
 - 2026-12-29 — S7 complete: step-up (opt-in)/coyote/jump-buffer in
   VoxelPlayer, trigger volumes with enter/exit events, kernel

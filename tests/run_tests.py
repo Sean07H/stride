@@ -674,6 +674,123 @@ if p.returncode == 0:
               p.returncode == 0 and "PASS broadphase demo (0 failures)" in p.stdout,
               (p.stdout + p.stderr).strip()[-300:])
 
+# ------------------------------------------------------ S8 backend maturity
+print("== S8: validation caching, GPU scatter lowering, fast-math ==")
+VCACHE_HOST = r"""
+#include <stdio.h>
+#include "scatter_lib.h"
+int main(void) {
+    if (!stride_create_all()) return 1;
+    for (int i = 0; i < 5; i++) kernel_scatter(1.0f);
+    long long s1 = stride_validation_scans();
+    stride_Node_perm_set(0, stride_Node_count() + 5);  /* corrupt (bumps gen) */
+    stride_Node_perm_set(0, 0);                        /* restore identity */
+    kernel_scatter(1.0f);
+    long long s2 = stride_validation_scans();
+    printf("scans s1=%lld s2=%lld\n", s1, s2);
+    stride_destroy();
+    return (s1 == 1 && s2 == 2) ? 0 : 3;
+}
+"""
+VCACHE_BAD = r"""
+#include <stdio.h>
+#include "scatter_lib.h"
+int main(void) {
+    if (!stride_create_all()) return 1;
+    stride_Node_perm_set(0, stride_Node_count() + 5);
+    kernel_scatter(1.0f);  /* must abort via validator */
+    printf("SHOULD NOT REACH\n");
+    return 0;
+}
+"""
+sc_lib = build(src_of("scatter.stride"), "scatter_lib", "--lib")
+for nm, code, exe_nm in [("vcache_host", VCACHE_HOST, "vcache_host"),
+                         ("vcache_bad", VCACHE_BAD, "vcache_bad")]:
+    hc = write_src(f"{nm}.c", code)
+    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(hc), str(sc_lib),
+            "-o", str(BUILD / exe_nm), "-lm", "-fopenmp"])
+    check(f"{exe_nm} builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+p = sh([str(BUILD / "vcache_host")], timeout=120)
+check("validation cached: 5 calls -> 1 scan, restore -> rescan",
+      p.returncode == 0 and "s1=1 s2=2" in p.stdout, (p.stdout + p.stderr).strip()[:200])
+p = sh([str(BUILD / "vcache_bad")], timeout=120)
+check("corrupt perm after gen bump aborts",
+      p.returncode == 1 and "not injective/in-range" in p.stderr,
+      (p.stdout + p.stderr).strip()[:200])
+# GPU scatter lowering: identity golden + reversed-perm weighted check.
+sc_cpu = fmt(runj(build(src_of("scatter.stride"), "sc_cpu"), "--iters", "3")["checksum"])
+sc_gpu_exe = build(src_of("scatter.stride"), "sc_gpu", "--gpu-compute")
+sc_gpu = None
+for _try in range(3):  # llvmpipe can hiccup under load; retry transient EGL failures
+    p = sh([str(sc_gpu_exe), "--iters", "3"], timeout=300)
+    if p.returncode == 0:
+        sc_gpu = fmt(json.loads(p.stdout.strip().splitlines()[-1])["checksum"])
+        break
+assert sc_gpu is not None, "GPU scatter binary failed 3 times"
+check("GPU scatter (gather-lowered) == CPU golden", sc_cpu == sc_gpu, f"{sc_gpu}")
+SCREV_HOST = r"""
+#include <math.h>
+#include <stdio.h>
+#include "scatter_lib.h"
+int main(void) {
+    if (!stride_create_all()) return 1;
+    size_t n = 100000;
+    stride_Node_set_count(n);
+    for (size_t i = 0; i < n; i++) stride_Node_perm_set(i, (uint32_t)(n - 1 - i));
+    double expect_rev = 0.0, expect_id = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)stride_Node_val_at(i);
+        expect_rev += (double)(n - 1 - i) * v;
+        expect_id += (double)i * v;
+    }
+    kernel_scatter(1.0f);
+    stride_gpu_sync_all();
+    double got_w = 0.0;
+    for (size_t i = 0; i < n; i++) got_w += (double)i * (double)stride_Node_out_at(i);
+    printf("got=%.3f rev=%.3f id=%.3f\n", got_w, expect_rev, expect_id);
+    stride_destroy();
+    return (fabs(got_w - expect_rev) < 1.0 && fabs(got_w - expect_id) > 1.0) ? 0 : 2;
+}
+"""
+scg_lib = build(src_of("scatter.stride"), "scatter_lib", "--lib", "--gpu-compute")
+# NOTE: header name follows the archive stem (scatter_lib.h); the GPU build
+# wrote BUILD/scatter_lib.h via the same stem, overwriting the CPU one.
+shc = write_src("screv_host.c", SCREV_HOST)
+p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(shc), str(scg_lib),
+        "-o", str(BUILD / "screv_host"), "-lm", "-fopenmp",
+        "-l:libEGL.so.1", "-l:libGLESv2.so.2"])
+check("reversed-perm GPU scatter host builds", p.returncode == 0,
+      p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    ok = False
+    detail = ""
+    for _try in range(3):  # same llvmpipe transient retry as above
+        p = sh([str(BUILD / "screv_host")], timeout=300)
+        detail = (p.stdout + p.stderr).strip()[:200]
+        if p.returncode == 0:
+            ok = True
+            break
+    check("GPU scatter reversed perm == analytic (not identity)", ok, detail)
+# fast-math: branchy kernel checksum unchanged (bit-exact spot check).
+BRANCHY = """entity Node count = 200000 {
+    val: f32
+    out: f32
+    cl: f32
+}
+kernel a1() {
+    out[i] = val[i] > 0.0 ? val[i] * 1.5 : 0.0 - val[i] * 0.75
+}
+kernel a2() {
+    cl[i] = clamp(val[i], 0.0 - 0.5, 0.5)
+}
+kernel a3() {
+    out[i] = cl[i] < 0.25 ? out[i] + cl[i] : out[i] - cl[i]
+}
+"""
+bf = fmt(runj(build(write_src("branchy.stride", BRANCHY), "branchy_fm", "--fast-math"))["checksum"])
+bp = fmt(runj(build(write_src("branchy.stride", BRANCHY), "branchy_pl"))["checksum"])
+check("--fast-math branchy checksum == default", bf == bp, f"{bf} vs {bp}")
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):

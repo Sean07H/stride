@@ -1023,6 +1023,33 @@ The voxel world becomes playable from a host shell:
 - Determinism: fixed-step play-demo replay is bit-identical
   across runs (suite compares full stdout).
 
+## v1.14 — Backend maturity, part 1 (S8)
+
+- GPU scatter lowering: single plain-assignment scatters whose
+  index field no kernel writes now run on the TF/GPU path. The
+  (cached) validator proves the bijection, the CPU inverts it
+  once per index-field generation, and the shader gathers at
+  `inv[j]` (`texelFetch` on an uploaded inverse-permutation
+  texture). Verified bit-exact vs CPU, including a reversed
+  permutation (would catch a broken inverse). Multi-statement
+  and accumulate scatters remain CPU-only.
+- Validation caching: index-field validators remember the field
+  generation they validated; `_set`/spawn/remove/load/init/
+  set_count bump generations, so steady-state calls skip the
+  O(n) scan (5 calls -> 1 scan, measured by the new
+  `stride_validation_scans()` export). Fields written by kernels
+  are never cached; direct `_data()` writes need
+  `stride_invalidate_validations()`.
+- `--fast-math` opt-in flag: 7.4x on select-heavy kernels
+  (bit-identical outputs verified), neutral elsewhere; off by
+  default because FP reassociation may change results.
+- Measurements in `docs/SUPEROPT.md`: flag-variant study on
+  generated C + PGO retest (branchy 0.95x, particles 0.99x).
+- Not in this environment: real-hardware GPU validation (only
+  Mesa llvmpipe here; the resident compute backend with TF
+  fallback already ships), LLVM IR backend and BOLT post-link
+  layout (no clang/llvm-bolt toolchain present).
+
 ## Files
 
 | Path | What it is |
