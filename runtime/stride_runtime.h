@@ -24,6 +24,15 @@
 /* must precede every include: MinGW locks _WIN32_WINNT on first header */
 #define _WIN32_WINNT 0x0601  /* condition variables (services section) */
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  /* GetSystemTimeAsFileTime (stride_now_seconds) */
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -216,15 +225,21 @@ static int stride_stepper_advance(StrideStepper *s, double frame_seconds) {
 }
 
 #if defined(_WIN32)
-#ifndef TIME_UTC
-#define TIME_UTC 1
-#endif
-int timespec_get(struct timespec *ts, int base);  /* hidden under -std=c11 in some MinGW headers; identical redecl is legal */
+/* MSVCRT exports no timespec_get (and MinGW -std=c11 hides it);
+ * FILETIME gives the same UTC realtime on every Windows vintage. */
+static void stride__realtime_now(struct timespec *ts) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long v = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    v -= 116444736000000000ULL;  /* 1601 -> 1970, in 100ns units */
+    ts->tv_sec = (time_t)(v / 10000000ULL);
+    ts->tv_nsec = (long)((v % 10000000ULL) * 100ULL);
+}
 #endif
 static double stride_now_seconds(void) {
     struct timespec ts;
 #if defined(_WIN32)  /* no CLOCK_MONOTONIC in MSVC-class headers */
-    timespec_get(&ts, TIME_UTC);
+    stride__realtime_now(&ts);
 #else
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif

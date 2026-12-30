@@ -4,8 +4,9 @@
 Builds particles + minecraft, times each (median of N runs), and
 fails if either regresses beyond GATE x its committed baseline
 in tests/perf_baseline.json. The gate is deliberately loose
-(2x): baselines were measured on the development machine, and
-CI runners differ — this catches gross regressions (wrong loop,
+(3x): baselines were measured on the development machine, and
+CI runners differ (identical code has measured 2.1x on a shared
+gcc-14 runner) — this catches gross regressions (wrong loop,
 lost vectorization, accidental O(n^2)), not noise.
 
 Run: python3 tests/perf_smoke.py   (exit 1 on regression)
@@ -22,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = ROOT / "tests" / "perf_baseline.json"
-GATE = 2.0
+GATE = 3.0
 BUILD = Path(tempfile.mkdtemp(prefix="stride_perf_"))
 
 

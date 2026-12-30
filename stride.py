@@ -56,7 +56,7 @@ def c_type(t: str) -> str:
     return C_TYPES[t]
 
 
-STRIDE_VERSION = "1.17.2"
+STRIDE_VERSION = "1.17.3"
 
 
 FUNCTIONS = {
@@ -2509,13 +2509,16 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
     lines.append(
         "#if defined(_WIN32)\n"
         "#include <malloc.h>\n"
-        "/* timespec_get/TIME_UTC are C11; some MinGW headers hide them\n"
-        " * under -std=c11 (__STRICT_ANSI__), and GCC>=14 makes implicit\n"
-        " * declarations errors. Identical redeclarations are legal. */\n"
-        "#ifndef TIME_UTC\n"
-        "#define TIME_UTC 1\n"
+        "/* MSVCRT (what MSYS2/MinGW64 links) exports no timespec_get,\n"
+        " * and MinGW headers hide the declaration under -std=c11;\n"
+        " * stride__now_s uses GetSystemTimeAsFileTime instead. */\n"
+        "#ifndef WIN32_LEAN_AND_MEAN\n"
+        "#define WIN32_LEAN_AND_MEAN\n"
         "#endif\n"
-        "int timespec_get(struct timespec *ts, int base);\n"
+        "#ifndef NOMINMAX\n"
+        "#define NOMINMAX\n"
+        "#endif\n"
+        "#include <windows.h>\n"
         "#else\n"
         "/* aligned_alloc is C11; MSYS2/Cygwin headers hide the declaration\n"
         " * under -std=c11, and GCC>=14 makes implicit declarations errors.\n"
@@ -2538,13 +2541,18 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         "#endif\n"
         "}\n"
         "static __attribute__((unused)) double stride__now_s(void) {\n"
-        "    struct timespec ts;\n"
-        "#if defined(_WIN32)  /* no CLOCK_MONOTONIC in MSVC-class headers */\n"
-        "    timespec_get(&ts, TIME_UTC);\n"
+        "#if defined(_WIN32)  /* FILETIME: UTC, 100ns units since 1601 */\n"
+        "    FILETIME ft;\n"
+        "    GetSystemTimeAsFileTime(&ft);\n"
+        "    {\n"
+        "        unsigned long long v = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;\n"
+        "        return (double)(v - 116444736000000000ULL) / 1e7;\n"
+        "    }\n"
         "#else\n"
+        "    struct timespec ts;\n"
         "    clock_gettime(CLOCK_MONOTONIC, &ts);\n"
-        "#endif\n"
         "    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;\n"
+        "#endif\n"
         "}\n"
     )
 

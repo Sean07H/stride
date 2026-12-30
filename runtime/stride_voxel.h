@@ -33,6 +33,15 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  /* GetSystemTimeAsFileTime (world_realtime_now below) */
+#endif
 #ifdef STRIDE_ASYNC_STREAMING
 #include <pthread.h>
 #include <unistd.h>
@@ -149,15 +158,22 @@ static uint64_t g_gpu_uploaded_at_bulk;   /* snapshot of the above after mesh_al
 static int g_edit_min_x, g_edit_max_x, g_edit_min_z, g_edit_max_z;
 
 #if defined(_WIN32)
-#ifndef TIME_UTC
-#define TIME_UTC 1
-#endif
-int timespec_get(struct timespec *ts, int base);  /* hidden under -std=c11 in some MinGW headers; identical redecl is legal */
+/* MSVCRT (the library MSYS2/MinGW64 links) exports no timespec_get,
+ * and MinGW headers hide it under -std=c11 anyway. FILETIME is in
+ * every Windows vintage and yields the same UTC realtime. */
+static void world_realtime_now(struct timespec *ts) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long v = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    v -= 116444736000000000ULL;  /* 1601 -> 1970, in 100ns units */
+    ts->tv_sec = (time_t)(v / 10000000ULL);
+    ts->tv_nsec = (long)((v % 10000000ULL) * 100ULL);
+}
 #endif
 static double world_now_ms(void) {
     struct timespec ts;
 #if defined(_WIN32)  /* no CLOCK_MONOTONIC in MSVC-class headers */
-    timespec_get(&ts, TIME_UTC);
+    world_realtime_now(&ts);
 #else
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
@@ -2777,7 +2793,7 @@ static int voxel_stream_async_tick(double budget_ms) {
         if (pending > 0 && remain > 0.0) {
             struct timespec ts;
 #if defined(_WIN32)
-            timespec_get(&ts, TIME_UTC);  /* same realtime epoch cond waits use */
+            world_realtime_now(&ts);  /* same realtime epoch cond waits use */
 #else
             clock_gettime(CLOCK_REALTIME, &ts);
 #endif

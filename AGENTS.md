@@ -14,7 +14,7 @@ compute, and FFI native C calls
 (transform-feedback gather lowering). A voxel-world runtime in C
 headers supports Minecraft-style streaming worlds, physics, and
 playable demos. Optional `--llvm` (clang IR → opt → llc) and `--bolt`
-(post-link layout) backends exist. Current version: 1.17.2.
+(post-link layout) backends exist. Current version: 1.17.3.
 
 ## Repository map
 
