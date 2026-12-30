@@ -1,0 +1,16 @@
+name: stride-macos
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + test (Homebrew GCC for libgomp; GPU cases skipped — no EGL on macOS)
+        env:
+          STRIDE_SKIP_GPU: "1"
+          STRIDE_SKIP_PERF: "1"
+        run: |
+          brew install gcc
+          export CC="$(ls $(brew --prefix)/bin/gcc-* | head -1)"
+          echo "Using CC=$CC"
+          ./build.sh

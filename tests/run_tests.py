@@ -57,6 +57,17 @@ def fmt(v):
     return "%.9g" % v
 
 
+# GPU cases can be skipped wholesale (Windows/macOS CI: no EGL/xvfb there).
+RUN_GPU = not os.environ.get("STRIDE_SKIP_GPU")
+
+
+def gpu_value(name, fn):
+    if not RUN_GPU:
+        print(f"  skip (STRIDE_SKIP_GPU): {name}")
+        return None
+    return fn()
+
+
 def write_src(name, text):
     p = BUILD / name
     p.write_text(text)
@@ -71,18 +82,21 @@ def src_of(rel):
 print("== golden checksums (harness) ==")
 b = build(src_of("particles.stride"), "p_cpu")
 check("particles CPU 999657169", fmt(runj(b)["checksum"]) == "999657169")
-b = build(src_of("particles.stride"), "p_gpu", "--gpu-compute")
-check("particles GPU-resident 999657169", fmt(runj(b)["checksum"]) == "999657169")
+_v = gpu_value("particles GPU-resident", lambda: fmt(runj(build(src_of("particles.stride"), "p_gpu", "--gpu-compute"))["checksum"]))
+if _v is not None:
+    check("particles GPU-resident 999657169", _v == "999657169")
 b = build(src_of("stencil.stride"), "st")
 check("stencil 1000x3", fmt(runj(b, "--count", "1000", "--iters", "3")["checksum"]) == "35.5016912")
 b = build(src_of("multi.stride"), "mu")
 check("multi 1000x3", fmt(runj(b, "--count", "1000", "--iters", "3")["checksum"]) == "37.3702953")
 g_cpu = fmt(runj(build(src_of("gather.stride"), "g_cpu"))["checksum"])
-g_gpu = fmt(runj(build(src_of("gather.stride"), "g_gpu", "--gpu-compute"))["checksum"])
-check("gather CPU==GPU", g_cpu == g_gpu, f"{g_cpu} vs {g_gpu}")
+g_gpu = gpu_value("gather GPU", lambda: fmt(runj(build(src_of("gather.stride"), "g_gpu", "--gpu-compute"))["checksum"]))
+if g_gpu is not None:
+    check("gather CPU==GPU", g_cpu == g_gpu, f"{g_cpu} vs {g_gpu}")
 s_cpu = fmt(runj(build(src_of("scatter.stride"), "s_cpu"))["checksum"])
-s_gpu = fmt(runj(build(src_of("scatter.stride"), "s_gpu", "--gpu-compute"))["checksum"])
-check("scatter CPU==GPU-build (CPU-only scatter)", s_cpu == s_gpu)
+s_gpu = gpu_value("scatter GPU-build", lambda: fmt(runj(build(src_of("scatter.stride"), "s_gpu", "--gpu-compute"))["checksum"]))
+if s_gpu is not None:
+    check("scatter CPU==GPU-build (gather-lowered)", s_cpu == s_gpu)
 check("gather==scatter identity value", g_cpu == s_cpu == "4.99999501e+11")
 b = build(src_of("minecraft.stride"), "vox")
 r = runj(b)
@@ -319,8 +333,9 @@ kernel a2() {
 ca = fmt(runj(build(write_src("s3a.stride", s3a), "s3a"))["checksum"])
 cb = fmt(runj(build(write_src("s3b.stride", s3b), "s3b"))["checksum"])
 check("ternary abs + clamp builtin == fabs/ternary twin", ca == cb, f"{ca} vs {cb}")
-cg = fmt(runj(build(write_src("s3a.stride", s3a), "s3a_gpu", "--gpu-compute"))["checksum"])
-check("select/clamp GPU == CPU", ca == cg, f"{cg}")
+cg = gpu_value("select/clamp GPU", lambda: fmt(runj(build(write_src("s3a.stride", s3a), "s3a_gpu", "--gpu-compute"))["checksum"]))
+if cg is not None:
+    check("select/clamp GPU == CPU", ca == cg, f"{cg}")
 
 BUILTINS_STRIDE = """entity Node count = 100000 {
     val: f32
@@ -405,8 +420,9 @@ kernel k1() {
 fa = fmt(runj(build(write_src("funcs.stride", FUNCS_MAIN), "funcs"))["checksum"])
 fb = fmt(runj(build(write_src("funcs_twin.stride", FUNCS_TWIN), "funcs_twin"))["checksum"])
 check("user funcs == inlined twin", fa == fb, f"{fa} vs {fb}")
-fg = fmt(runj(build(write_src("funcs.stride", FUNCS_MAIN), "funcs_gpu", "--gpu-compute"))["checksum"])
-check("user funcs GPU == CPU", fa == fg, f"{fg}")
+fg = gpu_value("user funcs GPU", lambda: fmt(runj(build(write_src("funcs.stride", FUNCS_MAIN), "funcs_gpu", "--gpu-compute"))["checksum"]))
+if fg is not None:
+    check("user funcs GPU == CPU", fa == fg, f"{fg}")
 
 PACK_ENT = """entity Node count = 100000 {
     life: i32
@@ -547,13 +563,16 @@ if p.returncode == 0:
         ok_wav = (len(data) == 44 + 6 * 512 * 2 and data[:4] == b"RIFF"
                   and any(b != 0 for b in data[44:]))
     check("audio WAV rendered non-silent", ok_wav)
-    env = {**os.environ, "STRIDE_SERVICES_GL": "1"}
-    p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_services")],
-           env=env, timeout=120)
-    check("camera/draw helpers under Xvfb",
-          p.returncode == 0 and "gl helpers: ok" in p.stdout
-          and "lib_demo_services: PASS" in p.stdout,
-          (p.stdout + p.stderr).strip()[:200])
+    if shutil.which("xvfb-run"):
+        env = {**os.environ, "STRIDE_SERVICES_GL": "1"}
+        p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_services")],
+               env=env, timeout=120)
+        check("camera/draw helpers under Xvfb",
+              p.returncode == 0 and "gl helpers: ok" in p.stdout
+              and "lib_demo_services: PASS" in p.stdout,
+              (p.stdout + p.stderr).strip()[:200])
+    else:
+        print("  skip (no xvfb-run): camera/draw helpers")
 
 # ---------------------------------------------------------- S6 voxel gameplay
 print("== S6: player controller, raycast editing, hybrid entities, saves ==")
@@ -569,13 +588,16 @@ if p.returncode == 0:
           (p.stdout + p.stderr).strip()[-300:])
     check("play counters sane", "placed=1 broken=1 bullet_hits=10" in p.stdout,
           p.stdout.strip().splitlines()[-2] if p.stdout.strip() else "")
-    env = {**os.environ, "STRIDE_PLAY_GL": "1", "STRIDE_PLAY_FRAMES": "3"}
-    p = sh(["xvfb-run", "-a", str(BUILD / "voxel_play_demo")],
-           env=env, timeout=300)
-    check("voxel_play_demo windowed frames under Xvfb",
-          p.returncode == 0 and "windowed play: frames=3" in p.stdout
-          and "PASS voxel play demo (0 failures)" in p.stdout,
-          (p.stdout + p.stderr).strip()[-300:])
+    if shutil.which("xvfb-run"):
+        env = {**os.environ, "STRIDE_PLAY_GL": "1", "STRIDE_PLAY_FRAMES": "3"}
+        p = sh(["xvfb-run", "-a", str(BUILD / "voxel_play_demo")],
+               env=env, timeout=300)
+        check("voxel_play_demo windowed frames under Xvfb",
+              p.returncode == 0 and "windowed play: frames=3" in p.stdout
+              and "PASS voxel play demo (0 failures)" in p.stdout,
+              (p.stdout + p.stderr).strip()[-300:])
+    else:
+        print("  skip (no xvfb-run): voxel_play_demo windowed frames")
 p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}",
         str(ROOT / "examples" / "savegame_demo.c"),
         "-o", str(BUILD / "savegame_demo"), "-lm", "-pthread"])
@@ -624,9 +646,9 @@ ray_b = RAY_ENT + """kernel probe() {
 ra = fmt(runj(build(write_src("ray_a.stride", ray_a), "ray_a"), "--iters", "1")["checksum"])
 rb = fmt(runj(build(write_src("ray_b.stride", ray_b), "ray_b"), "--iters", "1")["checksum"])
 check("raycast_dist weak grid == -1 twin", ra == rb, f"{ra} vs {rb}")
-rg = fmt(runj(build(write_src("ray_a.stride", ray_a), "ray_a_gpu", "--gpu-compute"),
-              "--iters", "1")["checksum"])
-check("raycast kernel GPU build falls back to CPU result", ra == rg, f"{rg}")
+rg = gpu_value("raycast GPU fallback", lambda: fmt(runj(build(write_src("ray_a.stride", ray_a), "ray_a_gpu", "--gpu-compute"), "--iters", "1")["checksum"]))
+if rg is not None:
+    check("raycast kernel GPU build falls back to CPU result", ra == rg, f"{rg}")
 RAY_HOST = r"""
 #include <math.h>
 #include <stdio.h>
@@ -719,15 +741,18 @@ check("corrupt perm after gen bump aborts",
       (p.stdout + p.stderr).strip()[:200])
 # GPU scatter lowering: identity golden + reversed-perm weighted check.
 sc_cpu = fmt(runj(build(src_of("scatter.stride"), "sc_cpu"), "--iters", "3")["checksum"])
-sc_gpu_exe = build(src_of("scatter.stride"), "sc_gpu", "--gpu-compute")
-sc_gpu = None
-for _try in range(3):  # llvmpipe can hiccup under load; retry transient EGL failures
-    p = sh([str(sc_gpu_exe), "--iters", "3"], timeout=300)
-    if p.returncode == 0:
-        sc_gpu = fmt(json.loads(p.stdout.strip().splitlines()[-1])["checksum"])
-        break
-assert sc_gpu is not None, "GPU scatter binary failed 3 times"
-check("GPU scatter (gather-lowered) == CPU golden", sc_cpu == sc_gpu, f"{sc_gpu}")
+if RUN_GPU:
+    sc_gpu_exe = build(src_of("scatter.stride"), "sc_gpu", "--gpu-compute")
+    sc_gpu = None
+    for _try in range(3):  # llvmpipe can hiccup under load; retry transient EGL failures
+        p = sh([str(sc_gpu_exe), "--iters", "3"], timeout=300)
+        if p.returncode == 0:
+            sc_gpu = fmt(json.loads(p.stdout.strip().splitlines()[-1])["checksum"])
+            break
+    assert sc_gpu is not None, "GPU scatter binary failed 3 times"
+    check("GPU scatter (gather-lowered) == CPU golden", sc_cpu == sc_gpu, f"{sc_gpu}")
+else:
+    print("  skip (STRIDE_SKIP_GPU): GPU scatter lowering")
 SCREV_HOST = r"""
 #include <math.h>
 #include <stdio.h>
@@ -752,25 +777,28 @@ int main(void) {
     return (fabs(got_w - expect_rev) < 1.0 && fabs(got_w - expect_id) > 1.0) ? 0 : 2;
 }
 """
-scg_lib = build(src_of("scatter.stride"), "scatter_lib", "--lib", "--gpu-compute")
-# NOTE: header name follows the archive stem (scatter_lib.h); the GPU build
-# wrote BUILD/scatter_lib.h via the same stem, overwriting the CPU one.
-shc = write_src("screv_host.c", SCREV_HOST)
-p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(shc), str(scg_lib),
-        "-o", str(BUILD / "screv_host"), "-lm", "-fopenmp",
-        "-l:libEGL.so.1", "-l:libGLESv2.so.2"])
-check("reversed-perm GPU scatter host builds", p.returncode == 0,
-      p.stderr[-300:] if p.returncode else "")
-if p.returncode == 0:
-    ok = False
-    detail = ""
-    for _try in range(3):  # same llvmpipe transient retry as above
-        p = sh([str(BUILD / "screv_host")], timeout=300)
-        detail = (p.stdout + p.stderr).strip()[:200]
-        if p.returncode == 0:
-            ok = True
-            break
-    check("GPU scatter reversed perm == analytic (not identity)", ok, detail)
+if RUN_GPU:
+    scg_lib = build(src_of("scatter.stride"), "scatter_lib", "--lib", "--gpu-compute")
+    # NOTE: header name follows the archive stem (scatter_lib.h); the GPU build
+    # wrote BUILD/scatter_lib.h via the same stem, overwriting the CPU one.
+    shc = write_src("screv_host.c", SCREV_HOST)
+    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(shc), str(scg_lib),
+            "-o", str(BUILD / "screv_host"), "-lm", "-fopenmp",
+            "-l:libEGL.so.1", "-l:libGLESv2.so.2"])
+    check("reversed-perm GPU scatter host builds", p.returncode == 0,
+          p.stderr[-300:] if p.returncode else "")
+    if p.returncode == 0:
+        ok = False
+        detail = ""
+        for _try in range(3):  # same llvmpipe transient retry as above
+            p = sh([str(BUILD / "screv_host")], timeout=300)
+            detail = (p.stdout + p.stderr).strip()[:200]
+            if p.returncode == 0:
+                ok = True
+                break
+        check("GPU scatter reversed perm == analytic (not identity)", ok, detail)
+else:
+    print("  skip (STRIDE_SKIP_GPU): reversed-perm GPU scatter")
 # fast-math: branchy kernel checksum unchanged (bit-exact spot check).
 BRANCHY = """entity Node count = 200000 {
     val: f32

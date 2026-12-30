@@ -13,6 +13,7 @@ Update baselines after intentional perf changes:
   python3 tests/perf_smoke.py --write-baseline
 """
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -59,6 +60,9 @@ def measure():
 
 
 def main():
+    if os.environ.get("STRIDE_SKIP_PERF"):
+        print("skip perf gate (STRIDE_SKIP_PERF set)")
+        return 0
     current = measure()
     if "--write-baseline" in sys.argv:
         BASELINE_PATH.write_text(json.dumps(current, indent=2) + "\n")

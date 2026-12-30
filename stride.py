@@ -2162,6 +2162,12 @@ def variant_priority(v: Variant) -> tuple:
     return (score, v.label())
 
 
+def _gpu_libs() -> list[str]:
+    if sys.platform == "win32":
+        return ["-lEGL", "-lGLESv2"]  # MinGW/Mesa import libs (no soname syntax)
+    return ["-l:libEGL.so.1", "-l:libGLESv2.so.2"]
+
+
 def _llvm_object(c_path: Path, obj_path: Path, variant: Variant, runtime_dir: Path) -> None:
     """LLVM backend (S8): clang -emit-llvm -> opt -O3 (loop/SLP
     vectorization over the checker-proven generated C) -> llc
@@ -2235,7 +2241,7 @@ def compile_c(c_path: Path, out_path: Path, variant: Variant, cc: str, extra_lib
     runtime_dir = Path(__file__).resolve().parent / "runtime"
     libs = list(extra_libs or [])
     if variant.gpu_compute:
-        libs += ["-l:libEGL.so.1", "-l:libGLESv2.so.2"]
+        libs += _gpu_libs()
     if variant.llvm:
         if extra_flags:
             raise StrideError("--llvm cannot combine with extra profile flags (e.g. --pgo)")
@@ -2569,7 +2575,7 @@ def main(argv: list[str]) -> int:
     build_dir = out_path.parent / "stride_build"
     build_dir.mkdir(parents=True, exist_ok=True)
     c_path = build_dir / (out_path.stem + ".generated.c")
-    gpu_libs = ["-l:libEGL.so.1", "-l:libGLESv2.so.2"] if (args.gpu or args.gpu_window) else None
+    gpu_libs = _gpu_libs() if (args.gpu or args.gpu_window) else None
     if gpu_libs is not None and args.gpu_window:
         gpu_libs = gpu_libs + ["-l:libX11.so.6"]
     if args.async_streaming:
@@ -2600,6 +2606,9 @@ def main(argv: list[str]) -> int:
     if args.lib and args.bolt:
         print("error: --bolt is a post-link executable optimization; not applicable to --lib", file=sys.stderr)
         return 1
+    if args.bolt and sys.platform == "win32":
+        print("error: --bolt unsupported on Windows (PE binaries)", file=sys.stderr)
+        return 1
     if args.bolt and args.debug:
         print("error: --bolt cannot be combined with --debug", file=sys.stderr)
         return 1
@@ -2627,7 +2636,7 @@ def main(argv: list[str]) -> int:
             header_path.write_text(gen_lib_header(prog, out_path.stem))
             print(f"[stride] library header -> {header_path}")
             if lib_variant.gpu_compute:
-                print("[stride] note: host program must link -l:libEGL.so.1 -l:libGLESv2.so.2 (GPU-resident kernels)")
+                print(f"[stride] note: host program must link {' '.join(_gpu_libs())} (GPU-resident kernels)")
         elif args.tune:
             if prog.world is not None:
                 autotune_voxel(c_path, out_path, args.cc, args.budget_seconds, args.tune_reps, gpu_libs, pgo=args.pgo)
