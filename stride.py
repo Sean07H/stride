@@ -42,7 +42,7 @@ C_TYPES = {
     "u64": "uint64_t",
 }
 
-STRIDE_VERSION = "1.14.0"
+STRIDE_VERSION = "1.15.0"
 
 
 FUNCTIONS = {

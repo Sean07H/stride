@@ -41,8 +41,8 @@ fallbacks), and `clock_gettime` needs a shim. This combination is
 Likely fine with GCC/Clang + libomp; `-l:libEGL.so.1` spellings
 may need adjustment where Mesa uses different sonames.
 
-Status: Linux/GCC is the only verified target. Windows/macOS CI
-workflows are in the tree (`.github/workflows/windows.yml`,
-`.github/workflows/macos.yml` -- MinGW-w64 + Mesa / Homebrew GCC,
-suite with `STRIDE_SKIP_GPU=1`); the PLAN S9 boxes stay unticked
-until a CI run or local build actually goes green.
+Status: verified on GitHub Actions (2026-12-29): Linux GCC
+12/13/14 (full suite incl. headless GPU); Windows MSYS2/MinGW-w64
+GCC 16 and macOS Homebrew GCC 16 on Apple Silicon with GPU cases
+skipped (`STRIDE_SKIP_GPU=1`); X11-window demos and MinGW ASan
+cells skip via capability probes where unavailable.

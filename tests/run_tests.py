@@ -867,7 +867,7 @@ check("--fast-math branchy checksum == default", bf == bp, f"{bf} vs {bp}")
 # ------------------------------------------------------ S9/S10 packaging & polish
 print("== S9/S10: ASan/UBSan passes, --debug/--werror builds, --version ==")
 p = sh(["python3", str(ROOT / "stride.py"), "--version"])
-check("--version prints 1.14.0", p.returncode == 0 and p.stdout.strip() == "stride 1.14.0",
+check("--version prints 1.15.0", p.returncode == 0 and p.stdout.strip() == "stride 1.15.0",
       p.stdout.strip())
 # Warnings-clean builds (backend -Wall -Wextra + -Werror).
 for src_nm, out_nm in [("particles.stride", "we_particles"),

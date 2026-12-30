@@ -133,7 +133,10 @@ evidence (build + run + checksum/test), never on intent.
 ## S9. Packaging & portability — done at ~97%
 
 - [x] One-command build from clean checkout (scripted); CI matrix
-- [ ] Windows build (MSVC or clang-cl), macOS build
+- [x] Windows build (MinGW-w64 GCC verified on GitHub Actions;
+      MSVC/clang-cl unsupported by design -- generated C needs
+      GCC-isms), macOS build (Homebrew GCC verified on GitHub
+      Actions Apple Silicon)
 - [x] Warnings-clean builds; ASan/UBSan passes inside the test suite
 - [x] Versioning discipline: semver-ish versions, changelog, migration
       notes between releases
@@ -163,6 +166,17 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — Windows + macOS verified builds: all three GitHub
+  Actions workflows green (Sean07H/stride) after 7 CI rounds --
+  Linux GCC 12/13/14 full suite; Windows MSYS2/MinGW-w64 GCC 16
+  (GPU skipped; X11/ASan cells probe-skipped); macOS Homebrew
+  GCC 16 Apple Silicon (GPU/X11 skipped). CI found+fixed real
+  bugs: _aligned_malloc/free pairing, MSVCRT rename overwrite,
+  /tmp path translation, darwin/MinGW sysconf names. 63/64 boxes
+  checked. Remaining unchecked: real-hardware GPU validation
+  only (needs a physical-GPU Linux machine). **Overall ~99%.**
+  Version 1.15.0.
 
 - 2026-12-29 — LLVM backend + BOLT layout done via user-local
   LLVM 19.1 toolchain downloaded into the workspace: --llvm

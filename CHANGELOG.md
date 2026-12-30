@@ -5,6 +5,19 @@ adds features (additive, generated-code compatible) and PATCH is
 fixes only. `stride.py --version` prints the current version.
 Save-file formats carry their own version (see SPEC.md).
 
+## 1.15.0 — verified multi-platform builds (PLAN S9 complete)
+
+- GitHub Actions green on all three platforms: Linux GCC 12/13/14
+  (full suite incl. headless GPU/Xvfb), Windows MSYS2/MinGW-w64
+  GCC 16, macOS Homebrew GCC 16 on Apple Silicon. Windows/macOS
+  skip GPU cases (`STRIDE_SKIP_GPU=1`); X11-window demos and
+  sanitizer cells skip via capability probes where unavailable.
+- Portability fixes driven by CI: symmetric `xaligned_free`
+  (MinGW `_aligned_malloc` pairing), portable tmp+rename file
+  replacement (MSVCRT rename won't overwrite), relative demo
+  file paths (MinGW exes don't translate `/tmp`), darwin/MinGW
+  async-pool size fallback, MSYS2 `libgomp` packaging.
+
 ## 1.14.0 — game-usable language + physics depth (PLAN S3–S8)
 
 - S3 expressiveness: ternary select, comparisons, bitwise/shift
