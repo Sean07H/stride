@@ -1063,7 +1063,7 @@ The voxel world becomes playable from a host shell:
 
 - One-command build: `./build.sh` (tool checks, smoke checksum,
   full suite) — verified from a clean tree with no `.git` and no
-  prebuilt artifacts (89/89). `.github/workflows/ci.yml` runs it
+  prebuilt artifacts (89/89). `.github/workflows/` (`ci.yml` Linux gcc-12/13/14; `windows.yml`/`macos.yml` portability, GPU cases skipped) runs it
   on Ubuntu across gcc-12/13/14 (not executed from this sandbox).
 - Warnings-clean gate: `--werror` (particles, scatter, minecraft
   build clean — fixed the unused-variable/field-generation and

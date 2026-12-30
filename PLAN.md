@@ -304,3 +304,10 @@ Definition-of-done audit once 1-4 land: clone/build/write/ship
 a sim/voxel game on Linux + Windows from docs/tests, with
 in-niche speed vs Rust already measured (16.7x hot pipeline,
 v1.12 benchmarks — re-verify on the GPU machine if desired).
+
+
+**CI prep (done in-tree, not yet run anywhere):** `windows.yml` (MSYS2/Mesa) and
+`macos.yml` (Homebrew gcc) workflows added; suite gained `STRIDE_SKIP_GPU`/`STRIDE_SKIP_PERF`
+gating + xvfb guards (Linux GPU-skip mode verified: 81 cases pass, 0 fail); `stride.py`
+links `-lEGL -lGLESv2` on Windows and rejects `--bolt` there. The Windows/macOS boxes
+stay unticked until a CI run (or local build) actually goes green.
