@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = Path(tempfile.mkdtemp(prefix="stride_tests_"))
+GCC = os.environ.get("CC", "gcc")  # macOS: brew gcc (Apple gcc=clang, no OpenMP)
 NPASS = NFAIL = 0
 FAILURES = []
 
@@ -104,7 +105,7 @@ check("voxel faces/mesh/light/glow", r["faces"] == 77393
       and r["mesh_checksum"] == 14099177556451833198
       and r["light_checksum"] == 3407960337522417501
       and r["glow_checksum"] == 3307403410167886263)
-p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-I", str(ROOT / "runtime"),
+p = sh([GCC, "-O3", "-march=native", "-std=c11", "-I", str(ROOT / "runtime"),
         str(src_of("physics_demo.c")), "-o", str(BUILD / "phys"), "-lm", "-lpthread"])
 check("physics demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
 if p.returncode == 0:
@@ -294,7 +295,7 @@ int main(int argc, char **argv) {
 lib_a = build(src_of("particles.stride"), "particles_lib.a", "--lib")
 check("lib archive+header", lib_a.exists() and (BUILD / "particles_lib.h").exists())
 host_c = write_src("lib_host.c", LIB_HOST)
-p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+p = sh([GCC, "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
         str(host_c), str(lib_a), "-o", str(BUILD / "lib_host"), "-lm"])
 check("lib host links+runs", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
@@ -386,7 +387,7 @@ int main(void) {
 """
 bs = fmt(runj(build(write_src("builtins.stride", BUILTINS_STRIDE), "builtins"))["checksum"])
 ref_c = write_src("builtins_ref.c", BUILTINS_REF_C)
-p = sh(["gcc", "-O3", "-march=native", "-std=c11", str(ref_c), "-o", str(BUILD / "builtins_ref"), "-lm"])
+p = sh([GCC, "-O3", "-march=native", "-std=c11", str(ref_c), "-o", str(BUILD / "builtins_ref"), "-lm"])
 check("builtins C reference builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
     br = fmt(runj(BUILD / "builtins_ref")["checksum"])
@@ -534,7 +535,7 @@ p = sh(["python3", str(ROOT / "stride.py"), "compile",
 check("dyn lib builds", p.returncode == 0 and (BUILD / "dyn_lib.h").exists(),
       p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
-    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}",
+    p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}",
             str(ROOT / "examples" / "lib_demo_dyn.c"), str(BUILD / "dyn_lib"),
             "-o", str(BUILD / "lib_demo_dyn"), "-lm", "-fopenmp"])
     check("lib_demo_dyn builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
@@ -546,7 +547,7 @@ if p.returncode == 0:
 
 # ------------------------------------------------------ S5 runtime services
 print("== S5: stats timers, asset loaders, audio hook, draw helpers ==")
-p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", f"-I{ROOT / 'runtime'}",
+p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", f"-I{ROOT / 'runtime'}",
         str(ROOT / "examples" / "lib_demo_services.c"), str(lib_a),
         "-o", str(BUILD / "lib_demo_services"), "-lm", "-fopenmp", "-lX11"])
 check("lib_demo_services builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
@@ -576,7 +577,7 @@ if p.returncode == 0:
 
 # ---------------------------------------------------------- S6 voxel gameplay
 print("== S6: player controller, raycast editing, hybrid entities, saves ==")
-p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
         "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
         str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
         "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
@@ -598,7 +599,7 @@ if p.returncode == 0:
               (p.stdout + p.stderr).strip()[-300:])
     else:
         print("  skip (no xvfb-run): voxel_play_demo windowed frames")
-p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}",
+p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}",
         str(ROOT / "examples" / "savegame_demo.c"),
         "-o", str(BUILD / "savegame_demo"), "-lm", "-pthread"])
 check("savegame_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
@@ -612,7 +613,7 @@ if p.returncode == 0:
 print("== S7: controller hardening, triggers, kernel raycast, broadphase ==")
 # Play demo now covers step-up/coyote/buffer/triggers (rebuilt above in S6
 # section sources -- rebuild here against updated headers).
-p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
         "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
         str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
         "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
@@ -670,7 +671,7 @@ int main(void) {
 """
 ray_lib = build(write_src("ray_a.stride", ray_a), "ray_lib", "--lib")
 rh = write_src("ray_host.c", RAY_HOST)
-p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(rh), str(ray_lib),
+p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", str(rh), str(ray_lib),
         "-o", str(BUILD / "ray_host"), "-lm", "-fopenmp"])
 check("raycast hybrid host links (strong grid override)", p.returncode == 0,
       p.stderr[-300:] if p.returncode else "")
@@ -685,7 +686,7 @@ p = sh(["python3", str(ROOT / "stride.py"), "compile",
         "-o", str(BUILD / "broadphase_lib")], cwd=ROOT)
 check("broadphase lib builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
-    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}",
+    p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}",
             str(ROOT / "examples" / "broadphase_demo.c"),
             str(BUILD / "broadphase_lib"),
             "-o", str(BUILD / "broadphase_demo"), "-lm", "-fopenmp"])
@@ -729,7 +730,7 @@ sc_lib = build(src_of("scatter.stride"), "scatter_lib", "--lib")
 for nm, code, exe_nm in [("vcache_host", VCACHE_HOST, "vcache_host"),
                          ("vcache_bad", VCACHE_BAD, "vcache_bad")]:
     hc = write_src(f"{nm}.c", code)
-    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(hc), str(sc_lib),
+    p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", str(hc), str(sc_lib),
             "-o", str(BUILD / exe_nm), "-lm", "-fopenmp"])
     check(f"{exe_nm} builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 p = sh([str(BUILD / "vcache_host")], timeout=120)
@@ -782,7 +783,7 @@ if RUN_GPU:
     # NOTE: header name follows the archive stem (scatter_lib.h); the GPU build
     # wrote BUILD/scatter_lib.h via the same stem, overwriting the CPU one.
     shc = write_src("screv_host.c", SCREV_HOST)
-    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(shc), str(scg_lib),
+    p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", str(shc), str(scg_lib),
             "-o", str(BUILD / "screv_host"), "-lm", "-fopenmp",
             "-l:libEGL.so.1", "-l:libGLESv2.so.2"])
     check("reversed-perm GPU scatter host builds", p.returncode == 0,
@@ -845,7 +846,7 @@ def asan_case(name, gen_src, run_args, extra_gcc=None, extra_srcs=None):
         check(f"ASan {name}: stride emit-c", False, p.stderr[-300:]); return
     exe = BUILD / f"{name}_asan"
     srcs = extra_srcs if extra_srcs else [str(gen_c)]
-    p = sh(["gcc", "-O1", "-g", "-std=c11", "-fsanitize=address,undefined",
+    p = sh([GCC, "-O1", "-g", "-std=c11", "-fsanitize=address,undefined",
             "-fopenmp", f"-I{ROOT / 'runtime'}", f"-I{BUILD}", "-DSTRIDE_PARALLEL=1",
             "-DSTRIDE_SIMD=1", "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL",
             "-DSTRIDE_GREEDY_MESH", *srcs, "-o", str(exe), "-lm", "-pthread",
@@ -889,7 +890,7 @@ check("perf_smoke within 2x baseline", p.returncode == 0, (p.stdout + p.stderr).
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):
-    p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+    p = sh([GCC, "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
             f"-I{ROOT}", f"-I{ROOT / 'runtime'}", str(src_of("lib_demo_gl.c")),
             str(lib_a), "-o", str(BUILD / "lib_demo_gl"), "-lm", "-lX11"])
     check("lib_demo_gl builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
