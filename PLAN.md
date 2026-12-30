@@ -252,3 +252,45 @@ tests, with simulation speed at or above Rust equivalents in-niche.
   (`examples/lib_demo.c`); bit-exact vs harness (SoA/arena/GPU-resident);
   harness regressions green. S2 ~85% (graphics demo remains) → **~42%**.
 
+
+## Remaining external work (needs hardware/OS/toolchain not in the dev sandbox)
+
+Four boxes are unchecked solely because the dev sandbox lacks a
+physical GPU, Windows/macOS, and clang/LLVM. Everything else
+(60/64) is done and suite-verified. To close them:
+
+1. **Windows build** — provide either (a) a Windows machine/VM
+   with MSYS2 MinGW-w64 (`pacman -S mingw-w64-x86_64-gcc
+   mingw-w64-x86_64-python`), clone, run `./build.sh` in the
+   MSYS2 shell, paste failures back; or (b) push the repo to
+   GitHub and enable Actions — `windows-latest` runners + MSYS2
+   can run the same build in CI (workflow to be added). Done =
+   build.sh green on Windows (GPU cases may need Mesa/ANGLE
+   soname guards in stride.py — small fixes expected).
+2. **macOS build** — a Mac (or `macos-latest` CI runner) with
+   Homebrew gcc, or clang + libomp (`brew install libomp`), plus
+   a CC wrapper adding `-Xpreprocessor -fopenmp -I$(brew
+   --prefix libomp)/include -L$(brew --prefix libomp)/lib`.
+   XQuartz only needed for windowed demos. Done = suite green
+   (GPU/EGL cases excluded or via MoltenVK — document result).
+3. **Real-hardware GPU validation** — any Linux machine with a
+   physical GPU + Mesa: run `python3 tests/run_tests.py`, plus
+   `examples/window_demo.c` on a real display. Done = suite
+   green with GPU checksums matching CPU and no silent CPU
+   fallback on stderr (resident compute path taken, TF fallback
+   exercised by disabling compute if possible).
+4. **LLVM backend + BOLT layout** — needs clang + llvm-bolt.
+   The agent sandbox has no root/apt and only 808MB in /tmp,
+   but the workspace has 20GB: a user-local LLVM tarball
+   download (~1GB) inside a single long session is feasible
+   and reduces this to agent-side work (add `--llvm` lowering
+   via clang -emit-llvm + opt pipeline, `--bolt` post-link;
+   verify checksums + bench vs GCC). Alternative: any machine
+   with `apt install clang llvm-bolt` whose logs can be pasted
+   back. Done = `--llvm`/`--bolt` builds pass the suite and
+   bench within noise of (or better than) the GCC backend.
+
+Definition-of-done audit once 1-4 land: clone/build/write/ship
+a sim/voxel game on Linux + Windows from docs/tests, with
+in-niche speed vs Rust already measured (16.7x hot pipeline,
+v1.12 benchmarks — re-verify on the GPU machine if desired).
