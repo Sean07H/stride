@@ -14,6 +14,16 @@
  */
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+static int demo_mkdir(const char *p) { return _mkdir(p) == 0; }
+static int demo_rmdir(const char *p) { return _rmdir(p) == 0; }
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+static int demo_mkdir(const char *p) { return mkdir(p, 0777) == 0; }
+static int demo_rmdir(const char *p) { return rmdir(p) == 0; }
+#endif
 #include "stride_voxel.h"
 #include "stride_nbt.h"
 #include "stride_anvil.h"
@@ -39,6 +49,49 @@ static void demo_pack(const uint16_t *vals, int bits, int64_t *out, size_t nlong
         if (off + bits > 64) ((uint64_t *)out)[li + 1] |= v >> (64 - off);
     }
 }
+
+static int demo_lz4_literals(const uint8_t *src, size_t len,
+                             uint8_t **out, size_t *out_len) {
+    uint8_t *buf = (uint8_t *)malloc(len + len / 255 + 2);
+    if (!buf) return 0;
+    size_t o = 0;
+    if (len < 15) {
+        buf[o++] = (uint8_t)(len << 4);
+    } else {
+        buf[o++] = 0xF0;
+        size_t rem = len - 15;
+        while (rem >= 255) { buf[o++] = 255; rem -= 255; }
+        buf[o++] = (uint8_t)rem;
+    }
+    memcpy(buf + o, src, len);
+    *out = buf;
+    *out_len = o + len;
+    return 1;
+}
+
+#if defined(STRIDE_NBT_WITH_ZLIB)
+static int demo_gzip(const uint8_t *src, size_t len, uint8_t **out, size_t *out_len) {
+    size_t cap = len + 1024;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return 0;
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    if (deflateInit2(&strm, 6, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(buf); return 0;
+    }
+    strm.next_in = (Bytef *)src;
+    strm.avail_in = (uInt)len;
+    strm.next_out = buf;
+    strm.avail_out = (uInt)cap;
+    int rc = deflate(&strm, Z_FINISH);
+    size_t have = cap - strm.avail_out;
+    deflateEnd(&strm);
+    if (rc != Z_STREAM_END) { free(buf); return 0; }
+    *out = buf;
+    *out_len = have;
+    return 1;
+}
+#endif
 
 int main(int argc, char **argv) {
     if (!voxel_world_init()) { printf("FAIL init\n"); return 1; }
@@ -146,6 +199,11 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) {
             StrideNbt *e = stride_nbt_compound(NULL);
             stride_nbt_add(e, stride_nbt_string("Name", names[i]));
+            if (i == 2) {
+                StrideNbt *pr = stride_nbt_compound("Properties");
+                stride_nbt_add(pr, stride_nbt_string("facing", "north"));
+                stride_nbt_add(e, pr);
+            }
             stride_nbt_add(pal, e);
         }
         stride_nbt_add(bs, stride_nbt_long_array("data", packed, 256));
@@ -158,6 +216,7 @@ int main(int argc, char **argv) {
         StrideAnvilStats st;
         CHECK(stride_anvil_apply_chunk(root, 0, 0, &st) == 1, "chunk applied");
         CHECK(st.unknown_entries == 1, "unknown palette entry counted");
+        CHECK(st.property_entries == 1, "palette Properties counted (not interpreted)");
         CHECK(get_block_world(0, 16, 0) == BLOCK_GRASS, "grass_block -> GRASS");
         CHECK(get_block_world(1, 16, 0) == BLOCK_STONE, "stone -> STONE");
         CHECK(get_block_world(2, 16, 0) == BLOCK_STONE, "unknown -> STONE fallback");
@@ -205,6 +264,162 @@ int main(int argc, char **argv) {
               "unprefixed spruce_log -> WOOD");
         CHECK(stride_anvil_block_from_name("minecraft:bedrock") == BLOCK_BEDROCK,
               "bedrock exact");
+    }
+
+    /* ---- phase 5: LZ4 block decompression + type-4 region ---- */
+    printf("== phase 5: LZ4 chunks ==\n");
+    {
+        /* fixed vector: match + extended match + final literals */
+        const uint8_t vec[] = { 0x30, 'a', 'b', 'c', 0x03, 0x00,
+                                0x0F, 0x03, 0x00, 0x01,
+                                0x30, 'x', 'y', 'z' };
+        char expect[30];
+        for (int i = 0; i < 27; i++) expect[i] = (char)('a' + (i % 3));
+        memcpy(expect + 27, "xyz", 3);
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        CHECK(stride_anvil__lz4_decompress(vec, sizeof(vec), &out, &out_len) == 1
+              && out_len == 30 && memcmp(out, expect, 30) == 0,
+              "lz4 match/extended-match vector");
+        free(out);
+        /* literal-length extension: 20 literals */
+        const char *twenty = "0123456789abcdefghij";
+        uint8_t vec2[32];
+        vec2[0] = 0xF0; vec2[1] = 5;
+        memcpy(vec2 + 2, twenty, 20);
+        out = NULL; out_len = 0;
+        CHECK(stride_anvil__lz4_decompress(vec2, 22, &out, &out_len) == 1
+              && out_len == 20 && memcmp(out, twenty, 20) == 0,
+              "lz4 literal-extension vector");
+        free(out);
+        /* corrupt: zero offset, and truncated vector */
+        const uint8_t bad_off[] = { 0x10, 'a', 0x00, 0x00 };
+        out = NULL; out_len = 0;
+        CHECK(stride_anvil__lz4_decompress(bad_off, sizeof(bad_off), &out, &out_len) == 0,
+              "lz4 zero offset rejected");
+        out = NULL; out_len = 0;
+        CHECK(stride_anvil__lz4_decompress(vec, sizeof(vec) - 1, &out, &out_len) == 0,
+              "lz4 truncated input rejected");
+        /* region integration: chunk stored as compression type 4 */
+        set_block_world(3, 20, 3, BLOCK_BEDROCK);
+        StrideNbt *root = stride_anvil_build_chunk(0, 0);
+        StrideNbtBuffer buf;
+        memset(&buf, 0, sizeof(buf));
+        CHECK(root && stride_nbt_write(root, &buf), "lz4 fixture NBT serialized");
+        stride_nbt_free(root);
+        uint8_t *compd = NULL;
+        size_t comp_len = 0;
+        CHECK(demo_lz4_literals(buf.data, buf.len, &compd, &comp_len) == 1,
+              "lz4 fixture compressed (literals)");
+        stride_nbt_buffer_free(&buf);
+        const char *path = "stride_anvil_demo_lz4.mca";
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL, "lz4 region file created");
+        if (f) {
+            uint8_t zeros[4096];
+            memset(zeros, 0, sizeof(zeros));
+            uint32_t total = (uint32_t)comp_len + 1;
+            uint32_t nsectors = (total + 4 + 4095) / 4096;
+            fwrite(zeros, 1, 4096, f);
+            fwrite(zeros, 1, 4096, f);
+            uint8_t hdr[5];
+            hdr[0] = (uint8_t)(total >> 24); hdr[1] = (uint8_t)(total >> 16);
+            hdr[2] = (uint8_t)(total >> 8); hdr[3] = (uint8_t)total;
+            hdr[4] = 4;
+            fwrite(hdr, 1, 5, f);
+            fwrite(compd, 1, comp_len, f);
+            uint32_t written = comp_len + 5;
+            while (written < nsectors * 4096u) {
+                uint32_t chunk = nsectors * 4096u - written;
+                if (chunk > 4096) chunk = 4096;
+                fwrite(zeros, 1, chunk, f);
+                written += chunk;
+            }
+            uint32_t off = (2u << 8) | nsectors;
+            uint8_t oh[4] = { (uint8_t)(off >> 24), (uint8_t)(off >> 16),
+                              (uint8_t)(off >> 8), (uint8_t)off };
+            fseek(f, 0, SEEK_SET);
+            fwrite(oh, 1, 4, f);
+            fclose(f);
+        }
+        free(compd);
+        set_block_world(3, 20, 3, BLOCK_AIR);
+        StrideAnvilStats rst;
+        CHECK(stride_anvil_read_region(path, 0, 0, &rst) == 1 && rst.chunks_loaded == 1,
+              "type-4 region chunk loaded");
+        CHECK(get_block_world(3, 20, 3) == BLOCK_BEDROCK, "lz4 chunk content applied");
+        remove(path);
+    }
+
+    /* ---- phase 6: world folder (level.dat + spawn region) ---- */
+    printf("== phase 6: world folder ==\n");
+    {
+        demo_mkdir("stride_test_world");
+        demo_mkdir("stride_test_world/region");
+        StrideAnvilStats wst;
+        CHECK(stride_anvil_write_region("stride_test_world/region/r.0.0.mca",
+                                        0, 0, &wst) == 1, "world region written");
+        StrideNbt *root = stride_nbt_compound("");
+        StrideNbt *data = stride_nbt_compound("Data");
+        stride_nbt_add(root, data);
+        stride_nbt_add(data, stride_nbt_int("DataVersion", 1234));
+        stride_nbt_add(data, stride_nbt_string("LevelName", "Demo World"));
+        stride_nbt_add(data, stride_nbt_int("SpawnX", 8));
+        stride_nbt_add(data, stride_nbt_int("SpawnY", 21));
+        stride_nbt_add(data, stride_nbt_int("SpawnZ", 8));
+        StrideNbtBuffer buf;
+        memset(&buf, 0, sizeof(buf));
+        CHECK(stride_nbt_write(root, &buf), "level.dat NBT serialized");
+        stride_nbt_free(root);
+        int wrote = 0;
+        {
+            FILE *f = fopen("stride_test_world/level.dat", "wb");
+            if (f) {
+#if defined(STRIDE_NBT_WITH_ZLIB)
+                uint8_t *gz = NULL;
+                size_t gz_len = 0;
+                if (demo_gzip(buf.data, buf.len, &gz, &gz_len)) {
+                    wrote = fwrite(gz, 1, gz_len, f) == gz_len;
+                    free(gz);
+                }
+#else
+                wrote = fwrite(buf.data, 1, buf.len, f) == buf.len;
+#endif
+                fclose(f);
+            }
+        }
+        stride_nbt_buffer_free(&buf);
+        CHECK(wrote, "level.dat written (gzipped when zlib built in)");
+        StrideAnvilWorldInfo info;
+        StrideAnvilStats rst;
+        CHECK(stride_anvil_read_world("stride_test_world", &info, &rst) == 1,
+              "world folder loaded");
+        CHECK(info.data_version == 1234 && info.spawn_x == 8 && info.spawn_y == 21
+              && info.spawn_z == 8 && info.region_x == 0 && info.region_z == 0
+              && strcmp(info.level_name, "Demo World") == 0,
+              "level.dat fields parsed");
+        CHECK(rst.chunks_loaded >= 1, "spawn region chunks applied");
+        /* negative spawn -> floor-divided region coords */
+        StrideNbt *r2 = stride_nbt_compound("");
+        StrideNbt *d2 = stride_nbt_compound("Data");
+        stride_nbt_add(r2, d2);
+        stride_nbt_add(d2, stride_nbt_int("SpawnX", -100));
+        stride_nbt_add(d2, stride_nbt_int("SpawnZ", 600));
+        StrideNbtBuffer b2;
+        memset(&b2, 0, sizeof(b2));
+        stride_nbt_write(r2, &b2);
+        stride_nbt_free(r2);
+        StrideAnvilWorldInfo info2;
+        CHECK(stride_anvil_parse_level_dat(b2.data, b2.len, &info2) == 1
+              && info2.region_x == -1 && info2.region_z == 1,
+              "negative spawn region coords floor-divide");
+        stride_nbt_buffer_free(&b2);
+        if (argc < 2) {
+            remove("stride_test_world/region/r.0.0.mca");
+            remove("stride_test_world/level.dat");
+            demo_rmdir("stride_test_world/region");
+            demo_rmdir("stride_test_world");
+        }
     }
 
     if (failures == 0) printf("anvil_demo PASS\n");

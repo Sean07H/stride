@@ -5,6 +5,34 @@ adds features (additive, generated-code compatible) and PATCH is
 fixes only. `stride.py --version` prints the current version.
 Save-file formats carry their own version (see SPEC.md).
 
+## 1.20.0 — 2026-12-29
+
+M6 continues: LZ4 chunks + world-folder loading.
+
+- stride_anvil.h reads compression type 4 (LZ4 block format):
+  bounds-checked decompressor (32 MiB cap; zero-offset,
+  overlap, and truncation rejected). The writer never emits
+  type 4 (still types 1/2/3).
+- Palette `Properties` compounds are now counted
+  (`StrideAnvilStats.property_entries`) but not interpreted;
+  writing still emits name-only palette entries. Blockstate
+  property semantics/preservation remain future M6 work.
+- World-folder loading: `stride_anvil_parse_level_dat` +
+  `stride_anvil_read_world` (level.dat via zlib/gzip inflate
+  with raw-NBT fallback -> DataVersion, LevelName,
+  SpawnX/Y/Z, spawn-region coords via floor division), then
+  loads `region/r.<rx>.<rz>.mca`. Game wiring:
+  `BLOCKHAVEN_WORLD=<folder>` loads the spawn region and
+  spawns the player at the level.dat spawn when it falls
+  inside the engine window (respawn point follows).
+- Fix: the region writer leaked the serialized NBT buffer on
+  the zlib-deflate path (one buffer per chunk; found by ASan,
+  anvil_demo is leak-clean now).
+- anvil_demo phases 5 (LZ4 vectors + type-4 region file) and
+  6 (world folder incl. negative-spawn floor division) plus a
+  suite world-load cell (123 passed / 0 failed locally;
+  vulkan/llvm/bolt probes env-skipped as before).
+
 ## 1.19.0 — 2026-12-29
 
 M6 continues: game-shell Anvil wiring + registry expansion.

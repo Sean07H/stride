@@ -2,7 +2,8 @@
  *
  * Reads and writes vanilla .mca region files over the Stride voxel
  * grid: sector header, per-chunk compression byte (1=gzip, 2=zlib,
- * 3=uncompressed; 4=LZ4 is rejected), chunk NBT via stride_nbt.h,
+ * 3=uncompressed, 4=LZ4 block -- decompressed here; we never write
+ * type 4), chunk NBT via stride_nbt.h,
  * 1.16+ paletted section storage (LSB-first packed long arrays,
  * entries may cross long boundaries; minimum 4 bits/entry; a
  * single-entry palette stores no data array), and sky-light nibble
@@ -15,7 +16,9 @@
  * blocks (log/leaves/plank variants, lamps) map to the nearest
  * canonical block. Unknown
  * palette entries become stone and are counted in the stats.
- * Properties (facing, axis, ...) are ignored for now (M7+). Direct
+ * Palette-entry Properties are counted (stats.property_entries)
+ * but not yet interpreted (facing, axis, ... are M7+ semantics);
+ * writing never emits Properties. Direct
  * (non-paletted) sections -- bits > 8 -- are skipped and counted.
  *
  * Requires stride_voxel.h to be included first. Chunk payloads use
@@ -34,6 +37,7 @@
 #endif
 
 #include "stride_nbt.h"
+#include <stdio.h>
 
 #if defined(STRIDE_NBT_WITH_ZLIB)
 #include <zlib.h>
@@ -46,6 +50,7 @@ typedef struct {
     int sections;          /* sections applied or written */
     int direct_sections;   /* skipped: direct (non-paletted) storage */
     int unknown_entries;   /* palette entries with no mapping (read) */
+    int property_entries;  /* palette entries carrying Properties (read) */
 } StrideAnvilStats;
 
 /* Vanilla name -> canonical block id. Canonical (exact round-trip)
@@ -218,6 +223,8 @@ static int stride_anvil_apply_chunk(StrideNbt *root, int chunk_x, int chunk_z,
         int bad_pal = 0;
         for (int pi = 0; pi < plen && pi < 256; pi++) {
             StrideNbt *entry = palette->u.kids.items[pi];
+            StrideNbt *props = entry ? stride_nbt_find(entry, "Properties") : NULL;
+            if (props && props->type == STRIDE_NBT_COMPOUND) st->property_entries++;
             const char *nm = entry ? stride_nbt_get_string(entry, "Name") : NULL;
             int ours = stride_anvil_block_from_name(nm);
             if (ours < 0) { st->unknown_entries++; ours = BLOCK_STONE; }
@@ -350,6 +357,62 @@ static void stride_anvil__append(StrideAnvilBuffer *b, const void *src, size_t n
     b->len += n;
 }
 
+/* LZ4 block format decompression (compression type 4): sequences of
+ * token/literals/[len-ext]/offset/matchlen-ext; the final sequence is
+ * literals only. No dictionary, no frame header. Bounds-checked;
+ * output capped at 32 MiB. Returns 1 on success. */
+static int stride_anvil__lz4_decompress(const uint8_t *src, size_t src_len,
+                                        uint8_t **out, size_t *out_len) {
+    *out = NULL; *out_len = 0;
+    if (!src || src_len == 0) return 0;
+    StrideAnvilBuffer b;
+    memset(&b, 0, sizeof(b));
+    size_t ip = 0;
+    int failed = 0;
+    while (ip < src_len && !failed) {
+        uint8_t token = src[ip++];
+        size_t litlen = token >> 4;
+        if (litlen == 15) {
+            uint8_t ext;
+            do {
+                if (ip >= src_len || litlen > (32u << 20)) { failed = 1; break; }
+                ext = src[ip++];
+                litlen += ext;
+            } while (ext == 255);
+        }
+        if (failed || litlen > src_len - ip) { failed = 1; break; }
+        stride_anvil__append(&b, src + ip, litlen);
+        ip += litlen;
+        if (b.oom) { failed = 1; break; }
+        if (ip >= src_len) break;  /* final literals-only sequence */
+        if (src_len - ip < 2) { failed = 1; break; }
+        size_t offset = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+        ip += 2;
+        if (offset == 0 || offset > b.len) { failed = 1; break; }
+        size_t matchlen = token & 15;
+        if (matchlen == 15) {
+            uint8_t ext;
+            do {
+                if (ip >= src_len || matchlen > (32u << 20)) { failed = 1; break; }
+                ext = src[ip++];
+                matchlen += ext;
+            } while (ext == 255);
+        }
+        if (failed) break;
+        matchlen += 4;
+        for (size_t i = 0; i < matchlen; i++) {
+            if (b.len > (32u << 20)) { failed = 1; break; }
+            uint8_t byte = b.data[b.len - offset];
+            stride_anvil__append(&b, &byte, 1);
+            if (b.oom) { failed = 1; break; }
+        }
+    }
+    if (failed || b.oom) { free(b.data); return 0; }
+    *out = b.data;
+    *out_len = b.len;
+    return 1;
+}
+
 #if defined(STRIDE_NBT_WITH_ZLIB)
 static int stride_anvil__inflate(const uint8_t *src, size_t src_len,
                                  uint8_t **out, size_t *out_len) {
@@ -455,6 +518,8 @@ static int stride_anvil_read_region(const char *path, int rx, int rz,
         size_t raw_len = 0;
         int have_raw = 0;
         if (comp == 3) { raw = payload; raw_len = clen - 1; have_raw = 1; payload = NULL; }
+        else if (comp == 4)
+            have_raw = stride_anvil__lz4_decompress(payload, clen - 1, &raw, &raw_len);
 #if defined(STRIDE_NBT_WITH_ZLIB)
         else if (comp == 1 || comp == 2)
             have_raw = stride_anvil__inflate(payload, clen - 1, &raw, &raw_len);
@@ -482,6 +547,117 @@ static int stride_anvil_read_region(const char *path, int rx, int rz,
     }
     fclose(f);
     return any;
+}
+
+/* ---- world folder (level.dat + spawn region) ---- */
+
+typedef struct {
+    int spawn_x, spawn_y, spawn_z;
+    int data_version;
+    int region_x, region_z;  /* derived from spawn chunk coords */
+    char level_name[64];
+} StrideAnvilWorldInfo;
+
+static int stride_anvil__floor_div(int a, int b) {
+    int q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+
+static int stride_anvil__join(char *dst, size_t cap, const char *dir, const char *rel) {
+    size_t dlen = strlen(dir);
+    int need_slash = dlen > 0 && dir[dlen - 1] != '/' && dir[dlen - 1] != '\\';
+    int n = snprintf(dst, cap, "%s%s%s", dir, need_slash ? "/" : "", rel);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static int stride_anvil__read_all(const char *path, uint8_t **out, size_t *out_len) {
+    *out = NULL; *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long size = ftell(f);
+    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc(size > 0 ? (size_t)size : 1);
+    if (!buf) { fclose(f); return 0; }
+    if (size > 0 && fread(buf, 1, (size_t)size, f) != (size_t)size) {
+        free(buf); fclose(f); return 0;
+    }
+    fclose(f);
+    *out = buf;
+    *out_len = (size_t)size;
+    return 1;
+}
+
+/* Parse raw (already decompressed) level.dat NBT bytes. Looks for
+ * the "Data" compound (falls back to the root), reads DataVersion,
+ * LevelName and SpawnX/SpawnY/SpawnZ (defaults 0/64/0), and derives
+ * the spawn region coords. Returns 1 on success. */
+static int stride_anvil_parse_level_dat(const uint8_t *data, size_t len,
+                                        StrideAnvilWorldInfo *info) {
+    if (!info) return 0;
+    memset(info, 0, sizeof(*info));
+    info->spawn_y = 64;
+    StrideNbt *root = NULL;
+    if (!stride_nbt_parse(data, len, &root)) return 0;
+    StrideNbt *d = stride_nbt_find(root, "Data");
+    if (!d || d->type != STRIDE_NBT_COMPOUND) d = root;
+    info->data_version = stride_nbt_get_int(d, "DataVersion", 0);
+    const char *ln = stride_nbt_get_string(d, "LevelName");
+    if (ln) {
+        size_t n = strlen(ln);
+        if (n > sizeof(info->level_name) - 1) n = sizeof(info->level_name) - 1;
+        memcpy(info->level_name, ln, n);
+        info->level_name[n] = '\0';
+    }
+    info->spawn_x = stride_nbt_get_int(d, "SpawnX", 0);
+    info->spawn_y = stride_nbt_get_int(d, "SpawnY", 64);
+    info->spawn_z = stride_nbt_get_int(d, "SpawnZ", 0);
+    info->region_x = stride_anvil__floor_div(stride_anvil__floor_div(info->spawn_x, 16), 32);
+    info->region_z = stride_anvil__floor_div(stride_anvil__floor_div(info->spawn_z, 16), 32);
+    stride_nbt_free(root);
+    return 1;
+}
+
+/* Load a whole vanilla world directory: parse <dir>/level.dat
+ * (gzip/zlib via STRIDE_NBT_WITH_ZLIB, or raw NBT), then apply the
+ * spawn region <dir>/region/r.<rx>.<rz>.mca into the world. Info
+ * is filled whenever level.dat parsed, even if the region is
+ * missing. Returns 1 if the region loaded at least one chunk. */
+static int stride_anvil_read_world(const char *world_dir,
+                                   StrideAnvilWorldInfo *info,
+                                   StrideAnvilStats *st) {
+    StrideAnvilWorldInfo dummy_info;
+    StrideAnvilStats dummy_st;
+    if (!info) info = &dummy_info;
+    if (!st) st = &dummy_st;
+    memset(&dummy_info, 0, sizeof(dummy_info));
+    memset(st, 0, sizeof(*st));
+    if (!world_dir) return 0;
+    char path[1024];
+    if (!stride_anvil__join(path, sizeof(path), world_dir, "level.dat")) return 0;
+    uint8_t *bytes = NULL;
+    size_t bytes_len = 0;
+    if (!stride_anvil__read_all(path, &bytes, &bytes_len)) return 0;
+    int have_info = 0;
+#if defined(STRIDE_NBT_WITH_ZLIB)
+    {
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        if (stride_anvil__inflate(bytes, bytes_len, &raw, &raw_len)) {
+            have_info = stride_anvil_parse_level_dat(raw, raw_len, info);
+            free(raw);
+        }
+    }
+#endif
+    if (!have_info)
+        have_info = stride_anvil_parse_level_dat(bytes, bytes_len, info);
+    free(bytes);
+    if (!have_info) return 0;
+    char rel[64];
+    snprintf(rel, sizeof(rel), "region/r.%d.%d.mca", info->region_x, info->region_z);
+    if (!stride_anvil__join(path, sizeof(path), world_dir, rel)) return 0;
+    return stride_anvil_read_region(path, info->region_x, info->region_z, st);
 }
 
 /* Write region (rx, rz) from the current world. Only chunks with a
@@ -552,7 +728,8 @@ static int stride_anvil_write_region(const char *path, int rx, int rz,
                 if (fwrite(pad4, 1, chunk, f) != chunk) ok = 0;
                 written += chunk;
             }
-            if (own_payload) free(payload); else stride_nbt_buffer_free(&buf);
+            if (own_payload) free(payload);
+            stride_nbt_buffer_free(&buf);
             next_sector += (long)nsectors;
             st->chunks_seen++;
             st->chunks_loaded++;

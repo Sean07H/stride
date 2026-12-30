@@ -1169,7 +1169,7 @@ check("--fast-math branchy checksum == default", bf == bp, f"{bf} vs {bp}")
 # ------------------------------------------------------ S9/S10 packaging & polish
 print("== S9/S10: ASan/UBSan passes, --debug/--werror builds, --version ==")
 p = sh(["python3", str(ROOT / "stride.py"), "--version"])
-check("--version prints 1.19.0", p.returncode == 0 and p.stdout.strip() == "stride 1.19.0",
+check("--version prints 1.20.0", p.returncode == 0 and p.stdout.strip() == "stride 1.20.0",
       p.stdout.strip())
 # Warnings-clean builds (backend -Wall -Wextra + -Werror).
 for src_nm, out_nm in [("particles.stride", "we_particles"),
@@ -1341,6 +1341,18 @@ else:
                   p.returncode == 0 and "Anvil region" in p.stdout
                   and "loaded" in p.stdout,
                   (p.stdout + p.stderr).strip()[-300:])
+            _world = BUILD / "stride_test_world"
+            if _world.exists():
+                _env3 = dict(os.environ, BLOCKHAVEN_FRAMES="5",
+                             BLOCKHAVEN_WORLD=str(_world))
+                p = sh(["xvfb-run", "-a", str(BUILD / "blockhaven")], cwd=BUILD,
+                       env=_env3, timeout=300)
+                check("blockhaven loads world folder (interactive)",
+                      p.returncode == 0 and "loaded" in p.stdout
+                      and "Demo World" in p.stdout,
+                      (p.stdout + p.stderr).strip()[-300:])
+            else:
+                print("  skip blockhaven world load (no world fixture)")
         else:
             print("  skip blockhaven anvil load (fixture generation failed)")
     else:

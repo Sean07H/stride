@@ -56,7 +56,7 @@ def c_type(t: str) -> str:
     return C_TYPES[t]
 
 
-STRIDE_VERSION = "1.19.0"
+STRIDE_VERSION = "1.20.0"
 
 
 FUNCTIONS = {

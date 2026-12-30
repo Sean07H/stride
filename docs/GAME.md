@@ -192,10 +192,21 @@ region into the streaming window in interactive mode (fixture-
 verified under Xvfb; suite cells build+selftest+load, probe-
 skipped where X11/zlib are unavailable), and the canonical
 block set grew to 35 ids (common vanilla terrain mapped 1:1).
-Remaining for full M6 acceptance: blockstate properties and
-direct sections, LZ4 chunk compression, the full registry
-beyond the terrain subset, and validation against a real
-locally generated vanilla world (dev-only per rule 3).
+LZ4 chunk reading + world-folder loading landed (v1.20.0):
+compression type 4 decompresses in `stride_anvil.h`
+(bounds-checked; the writer still emits types 1/2/3), palette
+`Properties` compounds are counted (`property_entries`) but
+not yet interpreted, and `stride_anvil_read_world` loads a
+vanilla world folder (level.dat spawn/name/DataVersion +
+spawn region). `BLOCKHAVEN_WORLD=<folder>` wires this into
+interactive play, spawning at the level.dat spawn when it
+falls inside the engine window (anvil_demo phases 5/6 +
+suite world-load cell cover it; fixture-verified under Xvfb
+for both gzipped and raw level.dat).
+Remaining for full M6 acceptance: blockstate property
+semantics/preservation on write, direct sections, the full
+registry beyond the terrain subset, and validation against a
+real locally generated vanilla world (dev-only per rule 3).
 
 ### M7 — Protocol compatibility (client, pinned version)
 Join a real vanilla server of the pinned version (target: the

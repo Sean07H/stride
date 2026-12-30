@@ -11,6 +11,10 @@
  *                          Anvil region (BLOCKHAVEN_ANVIL_RX/_RZ =
  *                          region coords, default 0,0) instead of
  *                          generating terrain
+ *   BLOCKHAVEN_WORLD=<folder> interactive: load a vanilla world
+ *                          folder (level.dat + spawn region); the
+ *                          player spawns at the level.dat spawn when
+ *                          it falls inside the loaded engine window
  *   default                interactive first-person game window
  *                          (Linux/X11, or Windows/Win32+GDI blit)
  *
@@ -37,7 +41,7 @@
 #define STRIDE_NBT_WITH_ZLIB 1  /* Anvil chunk compression; link -lz */
 #include "stride_voxel.h"
 #include "stride_nbt.h"
-#include "stride_anvil.h"  /* M6: BLOCKHAVEN_ANVIL region loading */
+#include "stride_anvil.h"  /* M6: Anvil region / world-folder loading */
 #if !defined(_WIN32) && !defined(__MINGW32__)
 #include "stride_runtime.h"
 #else
@@ -1461,17 +1465,36 @@ int main(void) {
     bh_make_tiles();
     if (!voxel_world_init()) { printf("voxelith: world init failed\n"); return 1; }
     const char *anvil_env = getenv("BLOCKHAVEN_ANVIL");
-    g_stream_gen_hook = anvil_env ? NULL : bh_generate_section;
+    const char *world_env = getenv("BLOCKHAVEN_WORLD");
+    int anvil_mode = (anvil_env != NULL) || (world_env != NULL);
+    g_stream_gen_hook = anvil_mode ? NULL : bh_generate_section;
     voxel_stream_init(64, 64);
     int loaded = 0;
-    if (!anvil_env) {
+    if (!anvil_mode) {
         const char *save_path = "voxelith.sav";
         FILE *f = fopen(save_path, "rb");
         if (!f) { save_path = "blockhaven.sav"; f = fopen(save_path, "rb"); }  /* legacy */
         if (f) { fclose(f); loaded = voxel_stream_load(save_path); }
     }
     voxel_stream_move_to(64, 64);
-    if (anvil_env) {
+    StrideAnvilWorldInfo winfo;
+    int have_winfo = 0;
+    memset(&winfo, 0, sizeof(winfo));
+    if (world_env) {
+        StrideAnvilStats wst;
+        memset(&wst, 0, sizeof(wst));
+        int ok = stride_anvil_read_world(world_env, &winfo, &wst);
+        have_winfo = ok;
+        printf("Voxelith: world %s: %s (%s), DataVersion %d, spawn %d,%d,%d, "
+               "%d chunks, %d sections, %d unknown entries, %d bad chunks\n",
+               world_env, ok ? "loaded" : "FAILED",
+               ok ? winfo.level_name : "<no level.dat>",
+               winfo.data_version, winfo.spawn_x, winfo.spawn_y, winfo.spawn_z,
+               wst.chunks_loaded, wst.sections, wst.unknown_entries,
+               wst.bad_chunks);
+        fflush(stdout);
+        sunlight_full();
+    } else if (anvil_env) {
         const char *rxe = getenv("BLOCKHAVEN_ANVIL_RX");
         const char *rze = getenv("BLOCKHAVEN_ANVIL_RZ");
         int arx = rxe ? atoi(rxe) : 0, arz = rze ? atoi(rze) : 0;
@@ -1492,14 +1515,22 @@ int main(void) {
     bh_spawn_x = 64.5f;
     bh_spawn_y = (float)(bh_ground_at(64, 64) + 1);
     bh_spawn_z = 64.5f;
+    if (have_winfo
+            && winfo.spawn_x >= WIN_X0B && winfo.spawn_z >= WIN_Z0B
+            && winfo.spawn_x < WIN_X0B + WORLD_W
+            && winfo.spawn_z < WIN_Z0B + WORLD_D) {
+        bh_spawn_x = (float)winfo.spawn_x + 0.5f;
+        bh_spawn_z = (float)winfo.spawn_z + 0.5f;
+        bh_spawn_y = (float)(bh_ground_at(winfo.spawn_x, winfo.spawn_z) + 1);
+    }
     if (voxel_player_controller_init(&s.player, bh_spawn_x, bh_spawn_y, bh_spawn_z) == NULL) {
         printf("voxelith: player init failed\n");
         return 1;
     }
     for (int i = 0; i < 4; i++) {
         float a = bh_randf() * 6.2831853f;
-        int bx = 64 + (int)(sinf(a) * (10.0f + bh_randf() * 10.0f));
-        int bz = 64 + (int)(cosf(a) * (10.0f + bh_randf() * 10.0f));
+        int bx = (int)bh_spawn_x + (int)(sinf(a) * (10.0f + bh_randf() * 10.0f));
+        int bz = (int)bh_spawn_z + (int)(cosf(a) * (10.0f + bh_randf() * 10.0f));
         if (bx > WIN_X0B + 2 && bz > WIN_Z0B + 2
                 && bx < WIN_X0B + WORLD_W - 2 && bz < WIN_Z0B + WORLD_D - 2)
             bh_spawn_mob(&bh_mobs[i], 0, bx, bz);
