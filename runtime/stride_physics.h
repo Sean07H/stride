@@ -33,6 +33,7 @@ typedef struct {
     float input_f, input_s;    /* forward/strafe wish, -1..1 */
     int input_jump;
     float speed;               /* horizontal run speed (blocks/s) */
+    float step_height;         /* auto step-up height, 0 = off */
     int on_ground;
     uint32_t id;
 } VoxelBody;
@@ -103,6 +104,20 @@ static int voxel_body_axis_blocked(const VoxelBody *b, int axis, int c) {
     return 0;
 }
 
+/* Step-up: the horizontal move was blocked; try raising the body
+ * by step_height and keeping the tentative position if the lifted
+ * AABB is free. Gravity settles the body onto the step. Returns 1
+ * if the lifted position was accepted. */
+static int try_step_up(VoxelBody *b, int axis) {
+    (void)axis;
+    float saved_y = b->y;
+    b->y += b->step_height;
+    if (!voxel_aabb_collides(b->x, b->y, b->z, b->hx, b->hy, b->hz))
+        return 1;
+    b->y = saved_y;
+    return 0;
+}
+
 /* Move one axis by delta; on penetration clamp flush against the
  * nearest blocking cell face and zero that velocity. Vertical
  * downward blocks also set on_ground. */
@@ -116,6 +131,8 @@ static void voxel_body_move_axis(VoxelBody *b, int axis, float delta) {
     if (delta > 0.0f) {
         for (int c = lo; c <= hi; c++) {
             if (voxel_body_axis_blocked(b, axis, c)) {
+                if (axis != 1 && b->step_height > 0.0f && try_step_up(b, axis))
+                    return;
                 *p = (float)c - h;
                 *v = 0.0f;
                 return;
@@ -124,6 +141,8 @@ static void voxel_body_move_axis(VoxelBody *b, int axis, float delta) {
     } else {
         for (int c = hi; c >= lo; c--) {
             if (voxel_body_axis_blocked(b, axis, c)) {
+                if (axis != 1 && b->step_height > 0.0f && try_step_up(b, axis))
+                    return;
                 *p = (float)(c + 1) + h;
                 *v = 0.0f;
                 if (axis == 1) b->on_ground = 1;
@@ -236,6 +255,14 @@ typedef struct {
     VoxelBody *body;
     float pitch;   /* look pitch radians, clamped [-1.5, 1.5] */
     float eye;     /* eye height above feet, blocks */
+    /* Hardening options (S7), set via voxel_player_set_options.
+     * step_height mirrors into body->step_height (0 = off). */
+    float step_height;
+    float coyote_s;     /* grace seconds after leaving ground */
+    float jump_buf_s;   /* jump-press buffering seconds */
+    float coyote_t, jump_buf_t;
+    int jump_held;      /* last held state from set_move */
+    int jump_prev;
 } VoxelPlayer;
 
 static VoxelPlayer *voxel_player_controller_init(VoxelPlayer *p,
@@ -243,6 +270,11 @@ static VoxelPlayer *voxel_player_controller_init(VoxelPlayer *p,
     p->body = voxel_player_spawn(feet_x, feet_y, feet_z);
     p->pitch = 0.0f;
     p->eye = 1.62f;
+    p->step_height = 0.0f;
+    p->coyote_s = 0.1f;
+    p->jump_buf_s = 0.12f;
+    p->coyote_t = p->jump_buf_t = 0.0f;
+    p->jump_held = p->jump_prev = 0;
     return p->body ? p : NULL;
 }
 
@@ -253,14 +285,122 @@ static void voxel_player_look(VoxelPlayer *p, float dyaw, float dpitch) {
     if (p->pitch < -1.5f) p->pitch = -1.5f;
 }
 
-static void voxel_player_set_move(VoxelPlayer *p, float fwd, float strafe, int jump) {
+static void voxel_player_set_move(VoxelPlayer *p, float fwd, float strafe, int jump_held) {
     p->body->input_f = fwd;
     p->body->input_s = strafe;
-    p->body->input_jump = jump;
+    p->jump_held = jump_held ? 1 : 0;
+}
+
+/* Hardening options: auto step-up height (blocks, 0=off), coyote
+ * grace and jump-buffer windows (seconds, 0 disables each). */
+static void voxel_player_set_options(VoxelPlayer *p, float step_height,
+                                     float coyote_s, float jump_buf_s) {
+    p->step_height = step_height;
+    p->body->step_height = step_height;
+    p->coyote_s = coyote_s;
+    p->jump_buf_s = jump_buf_s;
 }
 
 static void voxel_player_update(VoxelPlayer *p, float dt) {
-    voxel_body_step(p->body, dt);
+    VoxelBody *b = p->body;
+    /* Jump press edge -> buffer. */
+    if (p->jump_held && !p->jump_prev) p->jump_buf_t = p->jump_buf_s;
+    p->jump_prev = p->jump_held;
+    /* Coyote refresh while grounded, decay in air. */
+    if (b->on_ground) p->coyote_t = p->coyote_s;
+    else if (p->coyote_t > 0.0f) {
+        p->coyote_t -= dt;
+        if (p->coyote_t < 0.0f) p->coyote_t = 0.0f;
+    }
+    if (p->jump_buf_t > 0.0f) {
+        p->jump_buf_t -= dt;
+        if (p->jump_buf_t < 0.0f) p->jump_buf_t = 0.0f;
+    }
+    /* Buffered jump fires on ground or inside the coyote window.
+       In the coyote case the body is airborne and voxel_body_step
+       would ignore input_jump, so apply the jump velocity here. */
+    if (p->jump_buf_t > 0.0f && (b->on_ground || p->coyote_t > 0.0f)) {
+        if (!b->on_ground) b->vy = STRIDE_PHYSICS_JUMP_VEL;
+        b->input_jump = 1;
+        p->jump_buf_t = 0.0f;
+        p->coyote_t = 0.0f;
+    } else {
+        b->input_jump = 0;
+    }
+    voxel_body_step(b, dt);
+}
+
+/* ---- trigger volumes (S7): AABB regions with enter/exit events ----
+ * Fixed registry (32 volumes). The host polls each frame with its
+ * body list; transitions append events (trigger id, body id,
+ * entered flag) in poll order. State is keyed by body slot index
+ * in the global bodies array, so body pointers stay stable. */
+#define VOXEL_MAX_TRIGGERS 32
+
+typedef struct {
+    float minx, miny, minz, maxx, maxy, maxz;
+    int id;
+} VoxelTrigger;
+
+typedef struct {
+    int trigger_id;
+    uint32_t body_id;
+    int entered;   /* 1 = entered, 0 = exited */
+} VoxelTriggerEvent;
+
+static VoxelTrigger g_triggers[VOXEL_MAX_TRIGGERS];
+static int g_trigger_count;
+static uint8_t g_trigger_state[VOXEL_MAX_TRIGGERS][STRIDE_PHYSICS_MAX_BODIES];
+
+static void voxel_triggers_reset(void) {
+    g_trigger_count = 0;
+    memset(g_trigger_state, 0, sizeof(g_trigger_state));
+}
+
+/* Returns trigger index >= 0, or -1 when the registry is full. */
+static int voxel_trigger_add(float minx, float miny, float minz,
+                             float maxx, float maxy, float maxz, int id) {
+    if (g_trigger_count >= VOXEL_MAX_TRIGGERS) return -1;
+    VoxelTrigger *t = &g_triggers[g_trigger_count];
+    t->minx = minx; t->miny = miny; t->minz = minz;
+    t->maxx = maxx; t->maxy = maxy; t->maxz = maxz;
+    t->id = id;
+    return g_trigger_count++;
+}
+
+static int voxel_body_in_trigger(const VoxelBody *b, int ti) {
+    const VoxelTrigger *t = &g_triggers[ti];
+    return b->x + b->hx > t->minx && b->x - b->hx < t->maxx &&
+           b->y + b->hy > t->miny && b->y - b->hy < t->maxy &&
+           b->z + b->hz > t->minz && b->z - b->hz < t->maxz;
+}
+
+/* Polls the given bodies (pointers into the spawn array) against
+ * all triggers; writes transition events up to max_events and
+ * returns how many were written (extra transitions are dropped
+ * but state still advances). */
+static int voxel_triggers_poll(VoxelBody **bodies, int nbodies,
+                               VoxelTriggerEvent *events, int max_events) {
+    int nev = 0;
+    for (int bi = 0; bi < nbodies; bi++) {
+        VoxelBody *b = bodies[bi];
+        int slot = (int)(b - g_bodies);
+        if (slot < 0 || slot >= STRIDE_PHYSICS_MAX_BODIES) continue;
+        for (int ti = 0; ti < g_trigger_count; ti++) {
+            int inside = voxel_body_in_trigger(b, ti);
+            int was = g_trigger_state[ti][slot];
+            if (inside != was) {
+                g_trigger_state[ti][slot] = (uint8_t)inside;
+                if (nev < max_events) {
+                    events[nev].trigger_id = g_triggers[ti].id;
+                    events[nev].body_id = b->id;
+                    events[nev].entered = inside;
+                    nev++;
+                }
+            }
+        }
+    }
+    return nev;
 }
 
 static void voxel_player_eye(const VoxelPlayer *p, float *x, float *y, float *z) {

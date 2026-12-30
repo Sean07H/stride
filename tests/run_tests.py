@@ -586,6 +586,94 @@ if p.returncode == 0:
           p.returncode == 0 and "PASS savegame demo (0 failures)" in p.stdout,
           (p.stdout + p.stderr).strip()[-300:])
 
+# ------------------------------------------------------------- S7 physics depth
+print("== S7: controller hardening, triggers, kernel raycast, broadphase ==")
+# Play demo now covers step-up/coyote/buffer/triggers (rebuilt above in S6
+# section sources -- rebuild here against updated headers).
+p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+        "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
+        str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
+        "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
+check("voxel_play_demo (S7 headers) builds", p.returncode == 0,
+      p.stderr[-400:] if p.returncode else "")
+if p.returncode == 0:
+    p1 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+    check("S7 play phases PASS (step-up/coyote/buffer/triggers)",
+          p1.returncode == 0 and "PASS voxel play demo (0 failures)" in p1.stdout
+          and "coyote jump fires" in p1.stdout
+          and "trigger enter event fires" in p1.stdout,
+          (p1.stdout + p1.stderr).strip()[-300:])
+    p2 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+    check("fixed-step replay deterministic (identical stdout)",
+          p1.stdout == p2.stdout and p2.returncode == 0)
+# Kernel raycast builtin: weak grid (harness) == -1 twin; strong grid
+# override (lib host) == analytic distance.
+RAY_ENT = """entity Node count = 1000 {
+    px: f32
+    out: f32
+}
+"""
+ray_a = RAY_ENT + """kernel probe() {
+    out[i] = raycast_dist(px[i], 30.5, 0.5, 0.0, 0.0 - 1.0, 0.0, 100.0)
+}
+"""
+ray_b = RAY_ENT + """kernel probe() {
+    out[i] = 0.0 - 1.0
+}
+"""
+ra = fmt(runj(build(write_src("ray_a.stride", ray_a), "ray_a"), "--iters", "1")["checksum"])
+rb = fmt(runj(build(write_src("ray_b.stride", ray_b), "ray_b"), "--iters", "1")["checksum"])
+check("raycast_dist weak grid == -1 twin", ra == rb, f"{ra} vs {rb}")
+rg = fmt(runj(build(write_src("ray_a.stride", ray_a), "ray_a_gpu", "--gpu-compute"),
+              "--iters", "1")["checksum"])
+check("raycast kernel GPU build falls back to CPU result", ra == rg, f"{rg}")
+RAY_HOST = r"""
+#include <math.h>
+#include <stdio.h>
+#include "ray_lib.h"
+int stride_grid_solid(int x, int y, int z) { (void)x; (void)z; return y < 20; }
+int main(void) {
+    if (!stride_create_all()) return 1;
+    kernel_probe();
+    double sum = 0.0; int bad = 0;
+    for (size_t i = 0; i < stride_Node_count(); i++) {
+        float o = stride_Node_out_at(i);
+        sum += o;
+        if (fabsf(o - 10.5f) > 1e-4f) bad++;
+    }
+    printf("rayhost sum=%.3f bad=%d\n", sum, bad);
+    stride_destroy();
+    return (bad == 0 && fabs(sum - 10500.0) < 1.0) ? 0 : 2;
+}
+"""
+ray_lib = build(write_src("ray_a.stride", ray_a), "ray_lib", "--lib")
+rh = write_src("ray_host.c", RAY_HOST)
+p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", str(rh), str(ray_lib),
+        "-o", str(BUILD / "ray_host"), "-lm", "-fopenmp"])
+check("raycast hybrid host links (strong grid override)", p.returncode == 0,
+      p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "ray_host")], timeout=120)
+    check("raycast_dist strong grid == 10.5 analytic",
+          p.returncode == 0 and "sum=10500.000" in p.stdout,
+          (p.stdout + p.stderr).strip()[:200])
+# Broadphase gather proof.
+p = sh(["python3", str(ROOT / "stride.py"), "compile",
+        str(ROOT / "examples" / "broadphase.stride"), "--lib",
+        "-o", str(BUILD / "broadphase_lib")], cwd=ROOT)
+check("broadphase lib builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}",
+            str(ROOT / "examples" / "broadphase_demo.c"),
+            str(BUILD / "broadphase_lib"),
+            "-o", str(BUILD / "broadphase_demo"), "-lm", "-fopenmp"])
+    check("broadphase_demo builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+    if p.returncode == 0:
+        p = sh([str(BUILD / "broadphase_demo")], timeout=120)
+        check("broadphase_demo PASS (hash chains + gather)",
+              p.returncode == 0 and "PASS broadphase demo (0 failures)" in p.stdout,
+              (p.stdout + p.stderr).strip()[-300:])
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):

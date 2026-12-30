@@ -221,6 +221,82 @@ int main(void) {
     check(body->on_ground, "player lands after jump");
     check(penetrations == 0, "no penetration during move/jump");
 
+    /* Step-up (S7): with step_height=1.0 a one-block step is
+       mounted without jumping. */
+    voxel_player_set_options(&s.player, 1.0f, 0.1f, 0.12f);
+    int step_sx = (int)floorf(body->x) + 2;
+    int step_sz = (int)floorf(body->z);
+    set_block_world(step_sx, 21, step_sz, BLOCK_STONE);
+    world_update_after_edits();
+    in.fwd = 1.0f;
+    float step_max_feet = 0.0f;
+    for (int i = 0; i < 45; i++) {
+        play_update(&s, &in, STRIDE_PHYSICS_DT);
+        if (body_penetrating(body)) penetrations++;
+        float f = body->y - body->hy;
+        if (f > step_max_feet) step_max_feet = f;
+    }
+    check(step_max_feet >= 21.9f, "step-up mounts one-block step");
+    for (int i = 0; i < 40; i++) play_update(&s, &in, STRIDE_PHYSICS_DT);
+    in.fwd = 0.0f;
+    check(body->y - body->hy <= 21.1f, "step-up steps back down");
+    set_block_world(step_sx, 21, step_sz, BLOCK_AIR);
+    world_update_after_edits();
+    check(penetrations == 0, "no penetration during step-up");
+
+    /* Coyote time (S7): press jump just after walking off the
+       slab edge (pit carved beyond x=84) -- still jumps. */
+    for (int x = 85; x <= 92; x++)
+        for (int z = 58; z <= 66; z++)
+            for (int y = 8; y <= 34; y++) set_block_world(x, y, z, BLOCK_AIR);
+    world_update_after_edits();
+    body->x = 83.0f; body->y = 21.9f; body->z = 62.5f;
+    body->vx = body->vy = body->vz = 0.0f;
+    in.fwd = 1.0f;
+    int coyote_ok = 0, left_ground = 0;
+    for (int i = 0; i < 90 && !coyote_ok; i++) {
+        if (left_ground) {
+            in.jump = 1;
+            play_update(&s, &in, STRIDE_PHYSICS_DT);
+            in.jump = 0;
+            coyote_ok = body->vy > 1.0f;
+        } else {
+            play_update(&s, &in, STRIDE_PHYSICS_DT);
+            if (!body->on_ground) left_ground = 1;
+        }
+    }
+    in.fwd = 0.0f;
+    check(left_ground, "player walks off slab edge");
+    check(coyote_ok, "coyote jump fires after leaving ground");
+    /* Teleport back to the arena and settle. */
+    body->x = 58.5f; body->y = 21.9f; body->z = 62.5f;
+    body->vx = body->vy = body->vz = 0.0f;
+    for (int i = 0; i < 60; i++) play_update(&s, &in, STRIDE_PHYSICS_DT);
+    check(body->on_ground, "player resettles on arena");
+
+    /* Jump buffering (S7): press just before touchdown, the
+       buffered jump fires on landing. */
+    voxel_player_set_options(&s.player, 1.0f, 0.1f, 0.25f);
+    float buf_feet0 = body->y - body->hy;
+    in.jump = 1;
+    play_update(&s, &in, STRIDE_PHYSICS_DT);
+    in.jump = 0;
+    int buf_pressed = 0, buf_ok = 0;
+    for (int i = 0; i < 120 && !buf_ok; i++) {
+        float f = body->y - body->hy;
+        if (!buf_pressed && body->vy < 0.0f && f - buf_feet0 < 0.5f && f > buf_feet0 + 0.02f) {
+            in.jump = 1;
+            buf_pressed = 1;
+        }
+        play_update(&s, &in, STRIDE_PHYSICS_DT);
+        in.jump = 0;
+        float f2 = body->y - body->hy;
+        if (buf_pressed && body->vy > 3.0f && f2 - buf_feet0 < 0.35f) buf_ok = 1;
+    }
+    check(buf_pressed, "jump pressed before landing");
+    check(buf_ok, "buffered jump fires on landing");
+    for (int i = 0; i < 60; i++) play_update(&s, &in, STRIDE_PHYSICS_DT);
+
     /* Held-block selection (inventory-lite). */
     in.held_set = 3; /* BRICK */
     play_update(&s, &in, STRIDE_PHYSICS_DT);
@@ -330,6 +406,29 @@ int main(void) {
                   "rejected load leaves world untouched");
         }
         free(bytes);
+    }
+
+    /* Trigger volumes (S7): enter/exit events around the
+       placed/broken cell. */
+    voxel_triggers_reset();
+    int ti = voxel_trigger_add((float)tx, (float)ty, (float)tz,
+                               (float)tx + 1.0f, (float)ty + 1.0f, (float)tz + 1.0f, 77);
+    check(ti >= 0, "trigger registers");
+    {
+        VoxelBody *arr[1] = {body};
+        VoxelTriggerEvent ev[8];
+        int nev = voxel_triggers_poll(arr, 1, ev, 8);
+        check(nev == 0, "no trigger event while outside");
+        body->x = tx + 0.5f; body->y = ty + 0.5f; body->z = tz + 0.5f;
+        body->vx = body->vy = body->vz = 0.0f;
+        nev = voxel_triggers_poll(arr, 1, ev, 8);
+        check(nev == 1 && ev[0].entered == 1 && ev[0].trigger_id == 77,
+              "trigger enter event fires");
+        check(voxel_body_in_trigger(body, ti) == 1, "body_in_trigger true inside");
+        body->x += 5.0f;
+        nev = voxel_triggers_poll(arr, 1, ev, 8);
+        check(nev == 1 && ev[0].entered == 0, "trigger exit event fires");
+        check(voxel_body_in_trigger(body, ti) == 0, "body_in_trigger false outside");
     }
 
     /* Optional windowed play (top-down). */

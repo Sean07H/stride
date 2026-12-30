@@ -54,6 +54,7 @@ FUNCTIONS = {
     "floor": "floorf",
     "ceil": "ceilf",
     "pow": "powf",
+    "raycast_dist": "stride_raycast_dist",
 }
 
 
@@ -618,6 +619,7 @@ NUM_OR_IDENT_RE = re.compile(
 BUILTIN_ARITY = {
     "sqrt": 1, "fabs": 1, "abs": 1, "sin": 1, "cos": 1, "exp": 1, "log": 1,
     "floor": 1, "ceil": 1, "fract": 1, "min": 2, "max": 2, "pow": 2, "clamp": 3,
+    "raycast_dist": 7,
 }
 
 # Builtins with no direct C name: expanded to expressions before the
@@ -905,7 +907,7 @@ GLSL_IFMT = {"f32": "GL_R32F", "i32": "GL_R32I", "u32": "GL_R32UI"}
 GLSL_FMT = {"f32": "GL_RED", "i32": "GL_RED_INTEGER", "u32": "GL_RED_INTEGER"}
 GLSL_GTYPE = {"f32": "GL_FLOAT", "i32": "GL_INT", "u32": "GL_UNSIGNED_INT"}
 GLSL_CTYPE = {"f32": "float", "i32": "int", "u32": "uint"}
-GLSL_FN = {"sqrt": "sqrt", "fabs": "abs", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log", "abs": "abs", "min": "min", "max": "max",
+GLSL_FN = {"sqrt": "sqrt", "fabs": "abs", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log", "abs": "abs", "min": "min", "max": "max", "raycast_dist": "stride_raycast_dist",
     "clamp": "clamp", "fract": "fract", "floor": "floor", "ceil": "ceil", "pow": "pow"}
 GLSL_ZERO = {"f32": "0.0", "i32": "0", "u32": "0u"}
 GLSL_UNIFORM_FN = {"f32": "glUniform1f", "i32": "glUniform1i", "u32": "glUniform1ui"}
@@ -939,6 +941,8 @@ def kernel_field_access(kernel: Kernel, ent: Entity) -> tuple[list[Field], list[
 
 
 def gpu_eligible(prog: Program, kernel: Kernel) -> bool:
+    if any(re.search(r"\braycast_dist\s*\(", e) for _t, _o, e, _x in kernel.statements):
+        return False  # grid hook is a host/CPU facility (weak symbol)
     if kernel_has_scatter(kernel):
         return False  # transform feedback writes positionally; it cannot scatter
     ent = kernel_entity(prog, kernel)
@@ -1420,6 +1424,40 @@ def gen_user_funcs_c(prog: Program) -> list[str]:
     return out
 
 
+RAYCAST_C = [
+    "/* raycast_dist builtin support (S7): DDA over a host grid hook.",
+    "   stride_grid_solid is weak: standalone programs see empty space;",
+    "   hybrid hosts (lib mode) override it with a strong definition. */",
+    "__attribute__((weak)) int stride_grid_solid(int x, int y, int z) { (void)x; (void)y; (void)z; return 0; }",
+    "static float stride_raycast_dist(float ox, float oy, float oz, float dx, float dy, float dz, float maxd) {",
+    "    int x = (int)floorf(ox), y = (int)floorf(oy), z = (int)floorf(oz);",
+    "    if (stride_grid_solid(x, y, z)) return 0.0f;",
+    "    int stepx = dx > 0 ? 1 : -1, stepy = dy > 0 ? 1 : -1, stepz = dz > 0 ? 1 : -1;",
+    "    float tdx = dx != 0.0f ? fabsf(1.0f / dx) : 1e30f;",
+    "    float tdy = dy != 0.0f ? fabsf(1.0f / dy) : 1e30f;",
+    "    float tdz = dz != 0.0f ? fabsf(1.0f / dz) : 1e30f;",
+    "    float tmx = dx != 0.0f ? (stepx > 0 ? (x + 1.0f - ox) : (ox - x)) * tdx : 1e30f;",
+    "    float tmy = dy != 0.0f ? (stepy > 0 ? (y + 1.0f - oy) : (oy - y)) * tdy : 1e30f;",
+    "    float tmz = dz != 0.0f ? (stepz > 0 ? (z + 1.0f - oz) : (oz - z)) * tdz : 1e30f;",
+    "    float t = 0.0f;",
+    "    for (int guard = 0; guard < 4096; guard++) {",
+    "        if (tmx <= tmy && tmx <= tmz) { x += stepx; t = tmx; tmx += tdx; }",
+    "        else if (tmy <= tmz) { y += stepy; t = tmy; tmy += tdy; }",
+    "        else { z += stepz; t = tmz; tmz += tdz; }",
+    "        if (t > maxd) return -1.0f;",
+    "        if (stride_grid_solid(x, y, z)) return t;",
+    "    }",
+    "    return -1.0f;",
+    "}",
+    "",
+]
+
+
+def _uses_raycast(prog: Program) -> bool:
+    return any(re.search(r"\braycast_dist\s*\(", e)
+               for k in prog.kernels for _t, _o, e, _x in k.statements)
+
+
 def gen_validate(kernel: Kernel, prog: Program) -> str:
     """Runtime index validation for indirect kernels (v1.12).
 
@@ -1848,6 +1886,8 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
             lines.append(gen_validate(kernel, prog))
             lines.append("")
     lines.extend(gen_user_funcs_c(prog))
+    if _uses_raycast(prog):
+        lines.extend(RAYCAST_C)
     for kernel in prog.kernels:
         if gpu_eligible(prog, kernel):
             lines.append(gen_gpu_exec(kernel, prog))

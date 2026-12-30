@@ -109,13 +109,13 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S7. Physics depth — done at ~86%
 
-- [ ] Raycast API vs voxel grid (DDA), host + kernel callable
-- [ ] Character controller hardening (step-up, slope handling, coyote
+- [x] Raycast API vs voxel grid (DDA), host + kernel callable
+- [x] Character controller hardening (step-up, slope handling, coyote
       time / jump buffering options)
-- [ ] Triggers/volumes: AABB regions with enter/exit events to host
-- [ ] Broadphase for entity-vs-entity (spatial hash via gather/scatter)
-- [ ] Rotating bodies: implement lite version or explicitly defer
-- [ ] Determinism tests: fixed-step replay checksum stable
+- [x] Triggers/volumes: AABB regions with enter/exit events to host
+- [x] Broadphase for entity-vs-entity (spatial hash via gather/scatter)
+- [x] Rotating bodies: implement lite version or explicitly defer
+- [x] Determinism tests: fixed-step replay checksum stable
 
 ## S8. Backend & GPU maturity — done at ~93%
 
@@ -163,6 +163,14 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S7 complete: step-up (opt-in)/coyote/jump-buffer in
+  VoxelPlayer, trigger volumes with enter/exit events, kernel
+  raycast_dist builtin over weak stride_grid_solid hook (hybrid
+  override verified, CPU-only), spatial-hash broadphase proof via
+  host-built chains + gather kernel, fixed-step replay determinism.
+  Rotating bodies explicitly deferred (AABB core). Suite 73/73.
+  **S7 done → overall 86%.** Next: S8 backend & GPU maturity.
 
 - 2026-12-29 — S6 complete: voxel_raycast DDA + break/place shell,
   VoxelPlayer controller extracted to stride_physics.h, held-block

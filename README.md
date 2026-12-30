@@ -997,6 +997,32 @@ The voxel world becomes playable from a host shell:
   arrows look, Space jump, LMB/RMB break/place, wheel/1-9
   select, T time, Esc quit).
 
+## v1.14 — Physics depth (S7)
+
+- Controller hardening (`VoxelPlayer` options): opt-in auto
+  step-up (`step_height`, default off so legacy body behavior is
+  unchanged), coyote time, and jump buffering. Exercised in
+  `voxel_play_demo.c` (mounts a 1-block step, jumps just after
+  the slab edge, buffered jump fires on landing).
+- Raycast is now kernel-callable: builtin
+  `raycast_dist(ox,oy,oz,dx,dy,dz,maxd)` -> distance or -1,
+  emitted as a DDA over a weak `stride_grid_solid` hook.
+  Standalone programs see empty space; hybrid lib-mode hosts
+  override the hook strongly (verified: analytic 10.5 to a
+  host floor). Kernels using it are CPU-only (grid is host-side).
+- Trigger volumes: `voxel_trigger_add` / `voxel_triggers_poll`
+  AABB regions with enter/exit events to the host.
+- Broadphase proof: `examples/broadphase_demo.c` builds
+  spatial-hash buckets as linked lists over a Stride lib and
+  verifies gather-kernel chain sums against a serial model.
+  (Parallel bucket insertion would need atomics, which the
+  provable-parallel kernel model does not have; the build is
+  host-serial by design.)
+- Rotating bodies: explicitly deferred -- the physics core is
+  AABB-only; OBB sweep/rotation is post-v1.14 work.
+- Determinism: fixed-step play-demo replay is bit-identical
+  across runs (suite compares full stdout).
+
 ## Files
 
 | Path | What it is |
