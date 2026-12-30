@@ -22,6 +22,7 @@ import argparse
 import itertools
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1875,9 +1876,16 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         "}\n"
     )
     lines.append(
+        "#if defined(_WIN32)\n"
+        "#include <malloc.h>\n"
+        "#endif\n"
         "static void *xaligned_alloc(size_t alignment, size_t bytes) {\n"
         "    size_t rounded = (bytes + alignment - 1) & ~(alignment - 1);\n"
+        "#if defined(_WIN32)  /* MinGW/MSVC may not declare aligned_alloc */\n"
+        "    return _aligned_malloc(rounded, alignment);\n"
+        "#else\n"
         "    return aligned_alloc(alignment, rounded);\n"
+        "#endif\n"
         "}\n"
     )
 
@@ -2129,12 +2137,19 @@ class Variant:
         return defs
 
     def compiler_flags(self) -> list[str]:
+        # GCC on Apple Silicon rejects -march=native (native resolves to a
+        # -mcpu value such as apple-m1); use -mcpu=native there instead.
+        if (sys.platform == "darwin" and self.march == "native"
+                and platform.machine().lower().startswith(("arm", "aarch"))):
+            arch_flag = "-mcpu=native"
+        else:
+            arch_flag = f"-march={self.march}"
         if self.debug:
-            flags = ["-g", f"-march={self.march}"]
+            flags = ["-g", arch_flag]
             if self.werror:
                 flags.append("-Werror")
             return flags
-        flags = [f"-march={self.march}", "-mtune=native"]
+        flags = [arch_flag, "-mtune=native"]
         if self.fast_math:
             flags.append("-ffast-math")
         if self.werror:

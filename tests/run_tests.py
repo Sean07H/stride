@@ -12,6 +12,7 @@ GPU cases need the usual EGL/GLESv2 libs; GL-demo smoke needs xvfb-run
 """
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = Path(tempfile.mkdtemp(prefix="stride_tests_"))
-GCC = os.environ.get("CC", "gcc")  # macOS: brew gcc (Apple gcc=clang, no OpenMP)
+GCC = os.environ.get("CC", "gcc")
+MARCH_FLAG = "-mcpu=native" if (sys.platform == "darwin" and platform.machine().lower().startswith(("arm", "aarch"))) else "-march=native"  # macOS: brew gcc (Apple gcc=clang, no OpenMP)
 NPASS = NFAIL = 0
 FAILURES = []
 
@@ -105,7 +107,7 @@ check("voxel faces/mesh/light/glow", r["faces"] == 77393
       and r["mesh_checksum"] == 14099177556451833198
       and r["light_checksum"] == 3407960337522417501
       and r["glow_checksum"] == 3307403410167886263)
-p = sh([GCC, "-O3", "-march=native", "-std=c11", "-I", str(ROOT / "runtime"),
+p = sh([GCC, "-O3", MARCH_FLAG, "-std=c11", "-I", str(ROOT / "runtime"),
         str(src_of("physics_demo.c")), "-o", str(BUILD / "phys"), "-lm", "-lpthread"])
 check("physics demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
 if p.returncode == 0:
@@ -295,7 +297,7 @@ int main(int argc, char **argv) {
 lib_a = build(src_of("particles.stride"), "particles_lib.a", "--lib")
 check("lib archive+header", lib_a.exists() and (BUILD / "particles_lib.h").exists())
 host_c = write_src("lib_host.c", LIB_HOST)
-p = sh([GCC, "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+p = sh([GCC, "-O3", MARCH_FLAG, "-std=c11", "-fopenmp", f"-I{BUILD}",
         str(host_c), str(lib_a), "-o", str(BUILD / "lib_host"), "-lm"])
 check("lib host links+runs", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
@@ -387,7 +389,7 @@ int main(void) {
 """
 bs = fmt(runj(build(write_src("builtins.stride", BUILTINS_STRIDE), "builtins"))["checksum"])
 ref_c = write_src("builtins_ref.c", BUILTINS_REF_C)
-p = sh([GCC, "-O3", "-march=native", "-std=c11", str(ref_c), "-o", str(BUILD / "builtins_ref"), "-lm"])
+p = sh([GCC, "-O3", MARCH_FLAG, "-std=c11", str(ref_c), "-o", str(BUILD / "builtins_ref"), "-lm"])
 check("builtins C reference builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
 if p.returncode == 0:
     br = fmt(runj(BUILD / "builtins_ref")["checksum"])
@@ -890,7 +892,7 @@ check("perf_smoke within 2x baseline", p.returncode == 0, (p.stdout + p.stderr).
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):
-    p = sh([GCC, "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+    p = sh([GCC, "-O3", MARCH_FLAG, "-std=c11", "-fopenmp", f"-I{BUILD}",
             f"-I{ROOT}", f"-I{ROOT / 'runtime'}", str(src_of("lib_demo_gl.c")),
             str(lib_a), "-o", str(BUILD / "lib_demo_gl"), "-lm", "-lX11"])
     check("lib_demo_gl builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")

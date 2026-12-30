@@ -311,3 +311,12 @@ v1.12 benchmarks — re-verify on the GPU machine if desired).
 gating + xvfb guards (Linux GPU-skip mode verified: 81 cases pass, 0 fail); `stride.py`
 links `-lEGL -lGLESv2` on Windows and rejects `--bolt` there. The Windows/macOS boxes
 stay unticked until a CI run (or local build) actually goes green.
+
+
+**First CI run (2026-12-29, Sean07H/stride):** push + all 3 workflows triggered.
+Failures were first-run portability gaps, not Stride logic: linux gcc-12 absent
+from runner image; macOS workflow picked gcc-13 (alphabetical first) and GCC
+rejected `-march=native` on Apple Silicon; Windows/MinGW did not declare
+`aligned_alloc`. Fixes: install `${{ matrix.cc }}` in ci.yml; newest brew gcc +
+`-mcpu=native` on darwin/arm64 (stride.py and suite host builds); `_aligned_malloc`
+shim under `_WIN32`. Rerun pending -- boxes stay unticked until green.
