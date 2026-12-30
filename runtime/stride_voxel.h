@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <sys/types.h>  /* must precede sysctl.h (u_int/u_short) */
 #include <sys/sysctl.h>
 #endif
 #endif
@@ -3061,6 +3062,16 @@ static void voxel_stream_spill_disk_stats(uint32_t *records, uint32_t *live) {
     if (live) *live = g_spill_disk_live;
 }
 
+/* rename() replaces the destination atomically on POSIX, but MSVCRT
+ * rename refuses to overwrite an existing file (Windows). Remove the
+ * destination first there so tmp+rename saves/compactions portable. */
+static int stream_replace_file(const char *from, const char *to) {
+#if defined(_WIN32)
+    remove(to);
+#endif
+    return rename(from, to) == 0;
+}
+
 /* Rewrite the spill file keeping only live records (one per coord).
  * Returns 1 on success; on failure the original file is untouched
  * (or, worst case, left detached but intact for re-attach). */
@@ -3091,7 +3102,7 @@ static int voxel_stream_spill_compact(void) {
     if (!ok) { remove(tmp); free(tmp); return 0; }
     fclose(g_spill_disk_file);
     g_spill_disk_file = NULL;
-    if (rename(tmp, g_spill_disk_path) != 0) {
+    if (!stream_replace_file(tmp, g_spill_disk_path)) {
         remove(tmp);
         free(tmp);
         return 0;
@@ -3178,7 +3189,7 @@ static int voxel_stream_save(const char *path) {
     }
     if (fclose(f) != 0) ok = 0;
     if (!ok) { remove(tmp); free(tmp); return 0; }
-    if (rename(tmp, path) != 0) { remove(tmp); free(tmp); return 0; }
+    if (!stream_replace_file(tmp, path)) { remove(tmp); free(tmp); return 0; }
     free(tmp);
     return 1;
 }

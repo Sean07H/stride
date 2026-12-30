@@ -351,3 +351,14 @@ libasan/libubsan, `--werror` checks false-failed on the `.exe` suffix, and
 paths. Round-5 fixes: probe compiles `stride_runtime.h` itself (+ KeySym macro
 for MinGW), general sysconf fallback, ASan probe-and-skip, `_exe_exists`, demo
 paths made relative. Rerun pending.
+
+
+**Fifth CI run (2026-12-29): Linux GREEN; Windows 63 passed / 1 failed; macOS
+64 passed / 1 failed -- both single-cell `savegame_demo`.** Windows root cause:
+`voxel_stream_save`/spill compaction write `path.tmp` then `rename()` over the
+destination; MSVCRT rename refuses to overwrite existing files (POSIX replaces),
+so every re-save failed. macOS: round-4 sysctlbyname fix included
+`<sys/sysctl.h>` without `<sys/types.h>` first (`u_int` undeclared). Round-6
+fixes: `stream_replace_file()` (remove-then-rename on _WIN32) used at both
+sites; `<sys/types.h>` before `<sys/sysctl.h>` on darwin. Rerun pending --
+Windows/macOS boxes tick only on a fully green run.

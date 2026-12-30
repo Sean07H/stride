@@ -1,0 +1,66 @@
+diff --git a/PLAN.md b/PLAN.md
+index a25e986..1185ab1 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -351,3 +351,14 @@ libasan/libubsan, `--werror` checks false-failed on the `.exe` suffix, and
+ paths. Round-5 fixes: probe compiles `stride_runtime.h` itself (+ KeySym macro
+ for MinGW), general sysconf fallback, ASan probe-and-skip, `_exe_exists`, demo
+ paths made relative. Rerun pending.
++
++
++**Fifth CI run (2026-12-29): Linux GREEN; Windows 63 passed / 1 failed; macOS
++64 passed / 1 failed -- both single-cell `savegame_demo`.** Windows root cause:
++`voxel_stream_save`/spill compaction write `path.tmp` then `rename()` over the
++destination; MSVCRT rename refuses to overwrite existing files (POSIX replaces),
++so every re-save failed. macOS: round-4 sysctlbyname fix included
++`<sys/sysctl.h>` without `<sys/types.h>` first (`u_int` undeclared). Round-6
++fixes: `stream_replace_file()` (remove-then-rename on _WIN32) used at both
++sites; `<sys/types.h>` before `<sys/sysctl.h>` on darwin. Rerun pending --
++Windows/macOS boxes tick only on a fully green run.
+diff --git a/runtime/stride_voxel.h b/runtime/stride_voxel.h
+index fa3ffbb..de7b3a3 100644
+--- a/runtime/stride_voxel.h
++++ b/runtime/stride_voxel.h
+@@ -37,6 +37,7 @@
+ #include <pthread.h>
+ #include <unistd.h>
+ #if defined(__APPLE__)
++#include <sys/types.h>  /* must precede sysctl.h (u_int/u_short) */
+ #include <sys/sysctl.h>
+ #endif
+ #endif
+@@ -3061,6 +3062,16 @@ static void voxel_stream_spill_disk_stats(uint32_t *records, uint32_t *live) {
+     if (live) *live = g_spill_disk_live;
+ }
+ 
++/* rename() replaces the destination atomically on POSIX, but MSVCRT
++ * rename refuses to overwrite an existing file (Windows). Remove the
++ * destination first there so tmp+rename saves/compactions portable. */
++static int stream_replace_file(const char *from, const char *to) {
++#if defined(_WIN32)
++    remove(to);
++#endif
++    return rename(from, to) == 0;
++}
++
+ /* Rewrite the spill file keeping only live records (one per coord).
+  * Returns 1 on success; on failure the original file is untouched
+  * (or, worst case, left detached but intact for re-attach). */
+@@ -3091,7 +3102,7 @@ static int voxel_stream_spill_compact(void) {
+     if (!ok) { remove(tmp); free(tmp); return 0; }
+     fclose(g_spill_disk_file);
+     g_spill_disk_file = NULL;
+-    if (rename(tmp, g_spill_disk_path) != 0) {
++    if (!stream_replace_file(tmp, g_spill_disk_path)) {
+         remove(tmp);
+         free(tmp);
+         return 0;
+@@ -3178,7 +3189,7 @@ static int voxel_stream_save(const char *path) {
+     }
+     if (fclose(f) != 0) ok = 0;
+     if (!ok) { remove(tmp); free(tmp); return 0; }
+-    if (rename(tmp, path) != 0) { remove(tmp); free(tmp); return 0; }
++    if (!stream_replace_file(tmp, path)) { remove(tmp); free(tmp); return 0; }
+     free(tmp);
+     return 1;
+ }
