@@ -2087,6 +2087,8 @@ class Variant:
     fast_math: bool = False        # -ffast-math (opt-in; may break bit-exactness)
     debug: bool = False            # -O0 -g, no LTO (gdb-friendly generated code)
     werror: bool = False           # -Werror (warnings-clean gate)
+    llvm: bool = False             # clang emit-llvm -> opt -O3 -> llc (serial; no libomp needed)
+    bolt: bool = False             # llvm-bolt post-link layout (instrument/train/optimize)
 
     def label(self) -> str:
         base = f"p{int(self.parallel)}_s{int(self.simd)}_u{self.unroll}"
@@ -2100,6 +2102,12 @@ class Variant:
             base += f"_T{self.tile}"
         if self.gpu_compute:
             base += "_gpu"
+        if self.fast_math:
+            base += "_fm"
+        if self.llvm:
+            base += "_llvm"
+        if self.bolt:
+            base += "_bolt"
         return base if self.sec_greedy is None else f"{base}_g{self.sec_greedy}"
 
     def defines(self) -> list[str]:
@@ -2154,26 +2162,111 @@ def variant_priority(v: Variant) -> tuple:
     return (score, v.label())
 
 
+def _llvm_object(c_path: Path, obj_path: Path, variant: Variant, runtime_dir: Path) -> None:
+    """LLVM backend (S8): clang -emit-llvm -> opt -O3 (loop/SLP
+    vectorization over the checker-proven generated C) -> llc
+    object. Clang runs without -fopenmp (the tarball/distro libomp
+    runtime is not assumed), so OpenMP pragmas drop to serial
+    execution while vectorization still applies; the object links
+    with the regular cc driver. Checker proofs (restrict
+    pointers, no-alias field access, proven index validity) are
+    already encoded in the generated C and carried into the IR."""
+    clang = os.environ.get("CLANG") or shutil.which("clang")
+    if not clang:
+        raise StrideError("--llvm needs clang: install clang or set CLANG=/path/to/clang")
+    bindir = Path(clang).resolve().parent
+    opt = bindir / "opt"
+    llc = bindir / "llc"
+    for tool in (opt, llc):
+        if not tool.exists():
+            raise StrideError(f"--llvm: expected {tool} next to clang ({clang})")
+    # Drop defines that require omp.h (clang is invoked without -fopenmp).
+    defs = [d for d in variant.defines()
+            if not d.startswith(("-DSTRIDE_PARALLEL", "-DSTRIDE_SIMD", "-DSTRIDE_THREADS"))]
+    ll_path = obj_path.with_suffix(".ll")
+    opt_path = obj_path.with_suffix(".opt.ll")
+    steps = [
+        [clang, "-O1", "-S", "-emit-llvm", "-std=c11",
+         "-I", str(runtime_dir), *defs, f"-march={variant.march}",
+         *(["-ffast-math"] if variant.fast_math else []),
+         str(c_path), "-o", str(ll_path)],
+        [str(opt), "-O3", "-S", str(ll_path), "-o", str(opt_path)],
+        [str(llc), "-O3", f"-mcpu={variant.march}", "-relocation-model=pic",
+         "-filetype=obj", str(opt_path), "-o", str(obj_path)],
+    ]
+    for cmd in steps:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise StrideError(f"LLVM backend step failed:\n$ {' '.join(cmd)}\n{r.stderr.strip()}")
+    ll_path.unlink(missing_ok=True)
+    opt_path.unlink(missing_ok=True)
+
+
+def _bolt_pass(out_path: Path) -> None:
+    """BOLT-style post-link layout (S8): instrument the binary,
+    run it once (training), then rewrite hot code layout from the
+    collected profile. The input binary must have been linked
+    with -Wl,--emit-relocs (compile_c handles that when bolt is on)."""
+    bolt = os.environ.get("LLVM_BOLT") or shutil.which("llvm-bolt")
+    if not bolt:
+        raise StrideError("--bolt needs llvm-bolt: install llvm-bolt or set LLVM_BOLT=/path/to/llvm-bolt")
+    work = out_path.parent
+    inst = work / (out_path.stem + ".bolt_inst")
+    prof = work / (out_path.stem + ".bolt_prof.fdata")
+    tmp_out = work / (out_path.stem + ".bolt_out")
+    steps = [
+        [bolt, str(out_path), "-o", str(inst), "--instrument",
+         f"--instrumentation-file={prof}"],
+        [str(inst)],
+        [bolt, str(out_path), "-o", str(tmp_out), f"--data={prof}"],
+    ]
+    for cmd in steps:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            raise StrideError(f"BOLT step failed:\n$ {' '.join(cmd)}\n{r.stderr.strip()[-1200:]}")
+    shutil.move(str(tmp_out), str(out_path))
+    inst.unlink(missing_ok=True)
+    prof.unlink(missing_ok=True)
+    print("[stride] BOLT layout applied")
+
+
 def compile_c(c_path: Path, out_path: Path, variant: Variant, cc: str, extra_libs: list[str] | None = None, extra_flags: list[str] | None = None, lto: bool = True) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     runtime_dir = Path(__file__).resolve().parent / "runtime"
     libs = list(extra_libs or [])
     if variant.gpu_compute:
         libs += ["-l:libEGL.so.1", "-l:libGLESv2.so.2"]
-    cmd = [
-        cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
-        "-Wall", "-Wextra", "-fopenmp", *(["-flto"] if lto and not variant.debug else []),
-        "-I", str(runtime_dir),
-        *variant.defines(),
-        *variant.compiler_flags(),
-        *(extra_flags or []),
-        str(c_path), "-o", str(out_path), "-lm", *libs,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise StrideError(
-            f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
-        )
+    if variant.llvm:
+        if extra_flags:
+            raise StrideError("--llvm cannot combine with extra profile flags (e.g. --pgo)")
+        obj_path = out_path.parent / (out_path.stem + ".llvm.o")
+        _llvm_object(c_path, obj_path, variant, runtime_dir)
+        cmd = [cc, "-fopenmp", str(obj_path), "-o", str(out_path), "-lm", *libs,
+               *(["-Wl,--emit-relocs"] if variant.bolt else [])]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        obj_path.unlink(missing_ok=True)
+        if result.returncode != 0:
+            raise StrideError(
+                f"LLVM link failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
+            )
+    else:
+        cmd = [
+            cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
+            "-Wall", "-Wextra", "-fopenmp", *(["-flto"] if lto and not variant.debug else []),
+            "-I", str(runtime_dir),
+            *variant.defines(),
+            *variant.compiler_flags(),
+            *(extra_flags or []),
+            str(c_path), "-o", str(out_path), "-lm", *libs,
+            *(["-Wl,--emit-relocs"] if variant.bolt else []),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise StrideError(
+                f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
+            )
+    if variant.bolt:
+        _bolt_pass(out_path)
 
 
 def compile_lib(c_path: Path, out_path: Path, variant: Variant, cc: str) -> None:
@@ -2183,19 +2276,22 @@ def compile_lib(c_path: Path, out_path: Path, variant: Variant, cc: str) -> None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     runtime_dir = Path(__file__).resolve().parent / "runtime"
     obj_path = out_path.parent / (out_path.stem + "_libobj.o")
-    cmd = [
-        cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
-        "-Wall", "-Wextra", "-fopenmp",
-        "-I", str(runtime_dir),
-        *variant.defines(),
-        *variant.compiler_flags(),
-        "-c", str(c_path), "-o", str(obj_path),
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise StrideError(
-            f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
-        )
+    if variant.llvm:
+        _llvm_object(c_path, obj_path, variant, runtime_dir)
+    else:
+        cmd = [
+            cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
+            "-Wall", "-Wextra", "-fopenmp",
+            "-I", str(runtime_dir),
+            *variant.defines(),
+            *variant.compiler_flags(),
+            "-c", str(c_path), "-o", str(obj_path),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise StrideError(
+                f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
+            )
     ar_result = subprocess.run(["ar", "rcs", str(out_path), str(obj_path)], capture_output=True, text=True)
     if ar_result.returncode != 0:
         raise StrideError(f"archive failed: {ar_result.stderr.strip()}")
@@ -2432,6 +2528,8 @@ def main(argv: list[str]) -> int:
     c.add_argument("--fast-math", action="store_true", help="add -ffast-math (opt-in: can change FP results; huge wins on select-heavy kernels)")
     c.add_argument("--debug", action="store_true", help="debug build: -O0 -g, no LTO (for gdb on generated code)")
     c.add_argument("--werror", action="store_true", help="treat backend warnings as errors")
+    c.add_argument("--llvm", action="store_true", help="LLVM backend: clang -emit-llvm -> opt -O3 -> llc (serial, vectorized; needs clang)")
+    c.add_argument("--bolt", action="store_true", help="BOLT post-link layout: instrument, train, optimize (needs llvm-bolt)")
     c.add_argument("--tune-count", type=int, default=1_000_000)
     c.add_argument("--tune-iters", type=int, default=20)
     c.add_argument("--tune-reps", type=int, default=5, help="repetitions per variant for --tune on voxel programs")
@@ -2493,6 +2591,18 @@ def main(argv: list[str]) -> int:
     if args.lib and prog.world is not None:
         print("error: --lib is for entity programs (voxel programs build executables)", file=sys.stderr)
         return 1
+    if args.tune and (args.llvm or args.bolt):
+        print("error: --tune cannot be combined with --llvm/--bolt (autotuner only searches GCC variants)", file=sys.stderr)
+        return 1
+    if args.llvm and (args.pgo or args.debug):
+        print("error: --llvm cannot be combined with --pgo/--debug", file=sys.stderr)
+        return 1
+    if args.lib and args.bolt:
+        print("error: --bolt is a post-link executable optimization; not applicable to --lib", file=sys.stderr)
+        return 1
+    if args.bolt and args.debug:
+        print("error: --bolt cannot be combined with --debug", file=sys.stderr)
+        return 1
     if args.lib and (args.tune or args.pgo):
         print("error: --lib cannot be combined with --tune/--pgo (autotuning targets the harness executable; choose build flags explicitly)", file=sys.stderr)
         return 1
@@ -2510,6 +2620,7 @@ def main(argv: list[str]) -> int:
                 fast_math=args.fast_math,
                 debug=args.debug,
                 werror=args.werror,
+                llvm=args.llvm,
             )
             compile_lib(c_path, out_path, lib_variant, args.cc)
             header_path = out_path.with_suffix(".h") if out_path.suffix == ".a" else out_path.with_name(out_path.name + ".h")
@@ -2536,6 +2647,8 @@ def main(argv: list[str]) -> int:
                 fast_math=args.fast_math,
                 debug=args.debug,
                 werror=args.werror,
+                llvm=args.llvm,
+                bolt=args.bolt,
             )
             if args.pgo:
                 compile_c_pgo(c_path, out_path, variant, args.cc, gpu_libs)

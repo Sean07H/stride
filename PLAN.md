@@ -124,10 +124,10 @@ evidence (build + run + checksum/test), never on intent.
 - [x] Validation caching for index fields unchanged since last check
 - [ ] Real-hardware GPU validation (non-llvmpipe); compute-shader
       backend where available, TF kept as fallback
-- [ ] LLVM backend: emit IR + vectorization passes exploiting checker
+- [x] LLVM backend: emit IR + vectorization passes exploiting checker
       proofs (existing roadmap item 4)
 - [x] Superoptimizer experiments on tiny hot kernels (roadmap item 5)
-- [ ] BOLT-style post-link layout for `--pgo`; PGO retest on
+- [x] BOLT-style post-link layout for `--pgo`; PGO retest on
       branch-heavier workloads (post-S3)
 
 ## S9. Packaging & portability — done at ~97%
@@ -163,6 +163,16 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — LLVM backend + BOLT layout done via user-local
+  LLVM 19.1 toolchain downloaded into the workspace: --llvm
+  (clang -emit-llvm -> opt -O3 -> llc; serial/vectorized,
+  branchy 3.4x vs GCC default, particles 0.54x serial) and
+  --bolt (instrument/train/optimize, neutral on streaming
+  loops); bit-exact incl. voxel build; suite cases guarded by
+  clang/llvm-bolt presence (93/93 with toolchain). Remaining
+  unchecked: real-hardware GPU validation, Windows/macOS
+  verified builds. **Overall ~98%.**
 
 - 2026-12-29 — S10 remainder complete: VS Code TextMate grammar +
   extension manifest (editors/), gallery of 3 runnable mini-games

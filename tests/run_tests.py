@@ -834,6 +834,26 @@ asan_case("voxelplay", src_of("particles.stride"), [],
           extra_gcc=["-lX11"],
           extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
 
+# LLVM backend + BOLT layout (only when clang/llvm-bolt are available;
+# stride.py finds them via $CLANG/$LLVM_BOLT or PATH).
+_clang = os.environ.get("CLANG") or shutil.which("clang")
+_bolt = os.environ.get("LLVM_BOLT") or shutil.which("llvm-bolt")
+if _clang:
+    lv = build(src_of("particles.stride"), "lv_particles", "--llvm")
+    check("--llvm particles checksum == gcc",
+          fmt(runj(lv, "--count", "100000", "--iters", "5")["checksum"]) == "50004348.7")
+    lvb = build(write_src("branchy.stride", BRANCHY), "lv_branchy", "--llvm")
+    check("--llvm branchy checksum == gcc",
+          fmt(runj(lvb)["checksum"]) == fmt(runj(build(write_src("branchy.stride", BRANCHY), "gcc_branchy"))["checksum"]))
+else:
+    print("  skip --llvm cases (no clang found; set CLANG=/path/to/clang)")
+if _bolt:
+    bo = build(src_of("particles.stride"), "bo_particles", "--bolt")
+    check("--bolt particles checksum == gcc",
+          fmt(runj(bo, "--count", "100000", "--iters", "5")["checksum"]) == "50004348.7")
+else:
+    print("  skip --bolt case (no llvm-bolt found; set LLVM_BOLT=/path)")
+
 # Perf-regression smoke (loose 2x gate vs committed baseline; see file).
 p = sh(["python3", str(ROOT / "tests" / "perf_smoke.py")], timeout=600)
 check("perf_smoke within 2x baseline", p.returncode == 0, (p.stdout + p.stderr).strip()[:300])

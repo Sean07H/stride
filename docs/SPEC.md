@@ -193,7 +193,9 @@ kernels. Host-side APIs used by demos: `get_block_world` /
 
 `stride.py compile <file> -o <out> [flags]`: `--layout`,
 `--march`, `--threads`, `--tile`, `--unroll`, `--no-parallel`,
-`--no-simd`, `--gpu-compute`, `--tune`, `--pgo`, `--fast-math`
+`--no-simd`, `--gpu-compute`, `--tune`, `--pgo`, `--llvm`
+(clang IR + opt vectorization; serial, needs clang), `--bolt`
+(llvm-bolt post-link layout; needs llvm-bolt), `--fast-math`
 (opt-in, may change FP results), `--debug` (`-O0 -g`, no LTO),
 `--werror`, `--emit-c <path>`, `--lib`, `--cc`. Harness
 executables accept `--count N` (clamped to capacity) and

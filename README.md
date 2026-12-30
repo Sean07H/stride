@@ -1045,10 +1045,14 @@ The voxel world becomes playable from a host shell:
   default because FP reassociation may change results.
 - Measurements in `docs/SUPEROPT.md`: flag-variant study on
   generated C + PGO retest (branchy 0.95x, particles 0.99x).
-- Not in this environment: real-hardware GPU validation (only
-  Mesa llvmpipe here; the resident compute backend with TF
-  fallback already ships), LLVM IR backend and BOLT post-link
-  layout (no clang/llvm-bolt toolchain present).
+- LLVM backend (`--llvm`, clang IR -> opt -> llc) and BOLT
+  post-link layout (`--bolt`) added later with a user-local
+  LLVM 19 toolchain: branchy kernels run 3.4x faster than the
+  GCC default (vectorized selects; serial — no libomp assumed),
+  BOLT neutral on streaming loops; all checksums bit-identical.
+  Still not available here: real-hardware GPU validation (only
+  Mesa llvmpipe; resident compute backend with TF fallback
+  already ships).
 - Hotfix found in passing: `stride_gpu_tex_upload` now uploads
   row-wise — passing a count-sized buffer to `glTexImage2D`
   over-reads the padded W*H allocation (ASan heap-buffer-overflow,

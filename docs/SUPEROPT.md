@@ -49,6 +49,27 @@ of 7 interleaved runs, checksums identical:
 PGO stays opt-in: neutral on streaming kernels, small win on
 branch-heavy ones.
 
+## LLVM backend + BOLT (added later, local LLVM 19.1 toolchain)
+
+`stride.py --llvm` lowers generated C via clang `-emit-llvm`
+-> `opt -O3` -> `llc` (serial: no libomp assumed, OpenMP pragmas
+drop; vectorization remains). `--bolt` does post-link layout
+(instrument -> train -> optimize). Interleaved medians of 7,
+checksums bit-identical vs GCC throughout:
+
+| workload | gcc | llvm | bolt |
+|---|---|---|---|
+| particles 2M x 50 | 119.8 ms | 222.5 ms (serial) | 121.8 ms |
+| branchy 2M x 50 | 329.6 ms | **96.8 ms** | n/a |
+
+The LLVM loop/SLP vectorizer handles the select/clamp trees
+that GCC only vectorizes under `-ffast-math`; on streaming
+kernels the loss of OpenMP parallelism dominates. BOLT is
+neutral on these in-cache streaming loops (expected: layout
+matters more with large instruction footprints / branchy
+control flow at scale). Voxel (minecraft) also builds under
+`--llvm` bit-exact (~0.8x of GCC, serial).
+
 ## Not done here
 
 - BOLT-style post-link layout: `llvm-bolt` is not available in
