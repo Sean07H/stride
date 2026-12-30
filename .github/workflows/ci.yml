@@ -15,7 +15,7 @@ jobs:
       - name: Build + test (one command)
         env:
           CC: ${{ matrix.cc }}
-        run: ./build.sh
+        run: bash ./build.sh
       - name: Performance regression smoke (tracking; loose gate)
         # Baselines measured on the dev machine; shared runners are
         # slower, so this step reports but does not fail the build.

@@ -320,3 +320,12 @@ rejected `-march=native` on Apple Silicon; Windows/MinGW did not declare
 `aligned_alloc`. Fixes: install `${{ matrix.cc }}` in ci.yml; newest brew gcc +
 `-mcpu=native` on darwin/arm64 (stride.py and suite host builds); `_aligned_malloc`
 shim under `_WIN32`. Rerun pending -- boxes stay unticked until green.
+
+
+**Second CI run (2026-12-29):** Windows passed the `aligned_alloc` shim, then
+failed at link (`cannot find -lgomp` -- MSYS2 libgomp subpackage missing).
+Linux jobs installed their GCC but died at `./build.sh: Permission denied`
+(executable bit lost when committed from Windows/NTFS); macOS glob picked
+`gcc-ranlib-16`. Round-3 fixes: workflows invoke `bash ./build.sh`, macOS picks
+`gcc-[0-9]*`, Windows installs `mingw-w64-x86_64-libgomp`; build.sh +x restored
+via `git add --chmod=+x build.sh` on the pushing side. Rerun pending.

@@ -8,11 +8,11 @@ jobs:
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python mingw-w64-x86_64-mesa
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python mingw-w64-x86_64-mesa mingw-w64-x86_64-libgomp
       - name: Build + test (MinGW-w64 GCC; GPU cases skipped — no EGL sonames on Windows)
         shell: msys2 {0}
         env:
           CC: gcc
           STRIDE_SKIP_GPU: "1"
           STRIDE_SKIP_PERF: "1"
-        run: ./build.sh
+        run: bash ./build.sh

@@ -1,0 +1,61 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 871152b..b2990fa 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -15,7 +15,7 @@ jobs:
+       - name: Build + test (one command)
+         env:
+           CC: ${{ matrix.cc }}
+-        run: ./build.sh
++        run: bash ./build.sh
+       - name: Performance regression smoke (tracking; loose gate)
+         # Baselines measured on the dev machine; shared runners are
+         # slower, so this step reports but does not fail the build.
+diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
+index d5bd0de..e137ba8 100644
+--- a/.github/workflows/macos.yml
++++ b/.github/workflows/macos.yml
+@@ -11,6 +11,6 @@ jobs:
+           STRIDE_SKIP_PERF: "1"
+         run: |
+           brew install gcc
+-          export CC="$(ls $(brew --prefix)/bin/gcc-* | sort -V | tail -1)"
++          export CC="$(ls $(brew --prefix)/bin/gcc-[0-9]* | sort -V | tail -1)"
+           echo "Using CC=$CC"
+-          ./build.sh
++          bash ./build.sh
+diff --git a/.github/workflows/windows.yml b/.github/workflows/windows.yml
+index 91e7e03..d00811e 100644
+--- a/.github/workflows/windows.yml
++++ b/.github/workflows/windows.yml
+@@ -8,11 +8,11 @@ jobs:
+       - uses: msys2/setup-msys2@v2
+         with:
+           msystem: MINGW64
+-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python mingw-w64-x86_64-mesa
++          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python mingw-w64-x86_64-mesa mingw-w64-x86_64-libgomp
+       - name: Build + test (MinGW-w64 GCC; GPU cases skipped — no EGL sonames on Windows)
+         shell: msys2 {0}
+         env:
+           CC: gcc
+           STRIDE_SKIP_GPU: "1"
+           STRIDE_SKIP_PERF: "1"
+-        run: ./build.sh
++        run: bash ./build.sh
+diff --git a/PLAN.md b/PLAN.md
+index f358daf..ee186c4 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -320,3 +320,12 @@ rejected `-march=native` on Apple Silicon; Windows/MinGW did not declare
+ `aligned_alloc`. Fixes: install `${{ matrix.cc }}` in ci.yml; newest brew gcc +
+ `-mcpu=native` on darwin/arm64 (stride.py and suite host builds); `_aligned_malloc`
+ shim under `_WIN32`. Rerun pending -- boxes stay unticked until green.
++
++
++**Second CI run (2026-12-29):** Windows passed the `aligned_alloc` shim, then
++failed at link (`cannot find -lgomp` -- MSYS2 libgomp subpackage missing).
++Linux jobs installed their GCC but died at `./build.sh: Permission denied`
++(executable bit lost when committed from Windows/NTFS); macOS glob picked
++`gcc-ranlib-16`. Round-3 fixes: workflows invoke `bash ./build.sh`, macOS picks
++`gcc-[0-9]*`, Windows installs `mingw-w64-x86_64-libgomp`; build.sh +x restored
++via `git add --chmod=+x build.sh` on the pushing side. Rerun pending.

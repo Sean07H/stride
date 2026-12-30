@@ -11,6 +11,6 @@ jobs:
           STRIDE_SKIP_PERF: "1"
         run: |
           brew install gcc
-          export CC="$(ls $(brew --prefix)/bin/gcc-* | sort -V | tail -1)"
+          export CC="$(ls $(brew --prefix)/bin/gcc-[0-9]* | sort -V | tail -1)"
           echo "Using CC=$CC"
-          ./build.sh
+          bash ./build.sh
