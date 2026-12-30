@@ -804,8 +804,9 @@ def gen_kernel(kernel: Kernel, prog: Program, lib_mode: bool = False) -> str:
 
     signature = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in kernel.params)
     hot_names = {n for n, s in field_hotness(prog, ent).items() if s > 0}
-    _kprefix = "" if lib_mode else "static "
-    out = [f"{_kprefix}void kernel_{kernel.name}({signature}) {{"]
+    _kprefix = "static " if lib_mode else ""
+    _kname = f"kernel_{kernel.name}_impl" if lib_mode else f"kernel_{kernel.name}"
+    out = [f"{_kprefix}void {_kname}({signature}) {{"]
     for f in ent.fields:
         if f.name in referenced:
             if f.name in hot_names:
@@ -1606,6 +1607,32 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
     for ent in ents:
         out.extend(gen_save_load(ent, lib_mode=True))
         out.append("")
+    # Per-kernel CPU timers (S5): public wrappers time the impls.
+    for k in prog.kernels:
+        out.append(f"static double g_stride_stats_{k.name}_last_ms;")
+        out.append(f"static double g_stride_stats_{k.name}_total_ms;")
+        out.append(f"static long long g_stride_stats_{k.name}_calls;")
+    for k in prog.kernels:
+        sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in k.params)
+        args = ", ".join(p.name for p in k.params)
+        out.append(f"void kernel_{k.name}({sig}) {{")
+        out.append("    struct timespec _sa, _sb;")
+        out.append("    clock_gettime(CLOCK_MONOTONIC, &_sa);")
+        out.append(f"    kernel_{k.name}_impl({args});")
+        out.append("    clock_gettime(CLOCK_MONOTONIC, &_sb);")
+        out.append(f"    double _ms = (double)(_sb.tv_sec - _sa.tv_sec) * 1e3 + (double)(_sb.tv_nsec - _sa.tv_nsec) * 1e-6;")
+        out.append(f"    g_stride_stats_{k.name}_last_ms = _ms;")
+        out.append(f"    g_stride_stats_{k.name}_total_ms += _ms;")
+        out.append(f"    g_stride_stats_{k.name}_calls++;")
+        out.append("}")
+        out.append(f"double stride_stats_{k.name}_last_ms(void) {{ return g_stride_stats_{k.name}_last_ms; }}")
+        out.append(f"double stride_stats_{k.name}_total_ms(void) {{ return g_stride_stats_{k.name}_total_ms; }}")
+        out.append(f"long long stride_stats_{k.name}_calls(void) {{ return g_stride_stats_{k.name}_calls; }}")
+    out.append("void stride_stats_reset(void) {")
+    for k in prog.kernels:
+        out.append(f"    g_stride_stats_{k.name}_last_ms = 0.0; g_stride_stats_{k.name}_total_ms = 0.0; g_stride_stats_{k.name}_calls = 0;")
+    out.append("}")
+    out.append("")
     return out
 
 
@@ -1636,9 +1663,13 @@ def gen_lib_header(prog: Program, stem: str) -> str:
             out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void);")
             out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i);")
             out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v);")
+    out.append("void stride_stats_reset(void);")
     for k in prog.kernels:
         sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in k.params)
         out.append(f"void kernel_{k.name}({sig});")
+        out.append(f"double stride_stats_{k.name}_last_ms(void);")
+        out.append(f"double stride_stats_{k.name}_total_ms(void);")
+        out.append(f"long long stride_stats_{k.name}_calls(void);")
     out.append("")
     out.append("#ifdef __cplusplus")
     out.append("}")

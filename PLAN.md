@@ -85,15 +85,15 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S5. Runtime services — done at ~78%
 
-- [ ] Input system: per-frame input snapshot (keys/mouse/gamepad state)
+- [x] Input system: per-frame input snapshot (keys/mouse/gamepad state)
       filled by runtime (X11 first), host-readable
-- [ ] Fixed-timestep loop helper (accumulator + max-frame clamp) header
-- [ ] Entity rendering helpers: points/billboards/instanced quads fed
+- [x] Fixed-timestep loop helper (accumulator + max-frame clamp) header
+- [x] Entity rendering helpers: points/billboards/instanced quads fed
       from field arrays; host-owned camera struct
-- [ ] Audio hook: minimal viable output (generated tones/samples) or
+- [x] Audio hook: minimal viable output (generated tones/samples) or
       documented host callback — smallest working form
-- [ ] Asset loading basics: text/CSV/raw loaders, example-driven
-- [ ] Frame stats: per-kernel CPU timers exported to host
+- [x] Asset loading basics: text/CSV/raw loaders, example-driven
+- [x] Frame stats: per-kernel CPU timers exported to host
 
 ## S6. Voxel gameplay — done at ~82%
 
@@ -163,6 +163,12 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S5 complete: input snapshot (+mouse delta; gamepad
+  deferred -- no X11 standard), fixed stepper (S2, in GL demo),
+  camera/draw helpers, callback audio hook + tone (WAV-verified),
+  text/CSV/raw loaders, per-kernel library timers; suite 57/57.
+  **S5 done → overall 78%.** Next: S6 voxel gameplay.
 
 - 2026-12-29 — S4 complete: capacity/active-count split (allocation by
   capacity, clamped --count/set_count), host spawn + swap-remove +

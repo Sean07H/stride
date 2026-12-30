@@ -11,6 +11,7 @@ GPU cases need the usual EGL/GLESv2 libs; GL-demo smoke needs xvfb-run
 (skipped cleanly when unavailable). Extends as features land (S3+).
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -526,6 +527,33 @@ if p.returncode == 0:
         check("lib_demo_dyn PASS (spawn/remove/relink/save-load)",
               p.returncode == 0 and "lib_demo_dyn: PASS" in p.stdout,
               (p.stdout + p.stderr).strip()[:200])
+
+# ------------------------------------------------------ S5 runtime services
+print("== S5: stats timers, asset loaders, audio hook, draw helpers ==")
+p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}", f"-I{ROOT / 'runtime'}",
+        str(ROOT / "examples" / "lib_demo_services.c"), str(lib_a),
+        "-o", str(BUILD / "lib_demo_services"), "-lm", "-fopenmp", "-lX11"])
+check("lib_demo_services builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "lib_demo_services")], timeout=120)
+    check("lib_demo_services PASS (stats/assets/audio)",
+          p.returncode == 0 and "lib_demo_services: PASS" in p.stdout,
+          (p.stdout + p.stderr).strip()[:200])
+    check("stats line printed", "stats: calls=3" in p.stdout, p.stdout[:200])
+    wav = Path("/tmp/stride_demo_tone.wav")
+    ok_wav = False
+    if wav.exists():
+        data = wav.read_bytes()
+        ok_wav = (len(data) == 44 + 6 * 512 * 2 and data[:4] == b"RIFF"
+                  and any(b != 0 for b in data[44:]))
+    check("audio WAV rendered non-silent", ok_wav)
+    env = {**os.environ, "STRIDE_SERVICES_GL": "1"}
+    p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_services")],
+           env=env, timeout=120)
+    check("camera/draw helpers under Xvfb",
+          p.returncode == 0 and "gl helpers: ok" in p.stdout
+          and "lib_demo_services: PASS" in p.stdout,
+          (p.stdout + p.stderr).strip()[:200])
 
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")

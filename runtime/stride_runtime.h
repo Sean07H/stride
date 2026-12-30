@@ -1,6 +1,7 @@
 /* stride_runtime.h -- minimal host services for Stride library-mode
  * programs: an X11 window with a software framebuffer, a per-frame
- * input snapshot, and a fixed-timestep accumulator. The host owns
+ * input snapshot, a fixed-timestep accumulator, camera/draw
+ * helpers, an audio callback hook, and asset loaders. The host owns
  * the loop; kernels from a `--lib` build just step the simulation.
  *
  * Deps: X11 only (-lX11). Rendering is XPutImage of a uint32
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>  /* XDestroyImage */
 #include <X11/keysym.h>
@@ -120,6 +122,7 @@ typedef struct {
     uint8_t down[512];    /* held state, indexed by (keysym & 0x1FF) */
     uint8_t pressed[512]; /* edge: went down during this frame's poll */
     int mx, my;           /* last known mouse position */
+    int mdx, mdy;         /* mouse movement during this poll */
     unsigned buttons;     /* bit0=left, bit1=middle, bit2=right */
     int quit;             /* Esc/Q pressed or window closed */
 } StrideInput;
@@ -132,6 +135,7 @@ static int stride_key_pressed(const StrideInput *in, unsigned keysym) {
 }
 
 static void stride_window_poll(StrideWindow *sw, StrideInput *in) {
+    int start_x = in->mx, start_y = in->my;
     memset(in->pressed, 0, sizeof in->pressed);
     Atom wm_protocols = XInternAtom(sw->dpy, "WM_PROTOCOLS", False);
     Atom wm_delete = XInternAtom(sw->dpy, "WM_DELETE_WINDOW", False);
@@ -162,6 +166,8 @@ static void stride_window_poll(StrideWindow *sw, StrideInput *in) {
             in->mx = ev.xmotion.x; in->my = ev.xmotion.y;
         }
     }
+    in->mdx = in->mx - start_x;
+    in->mdy = in->my - start_y;
 }
 
 /* ---- fixed-timestep accumulator ---- */
@@ -198,4 +204,148 @@ static double stride_now_seconds(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* ---- camera + entity draw helpers (S5) ----
+ * Host-owned camera: world center (x, y) + zoom (pixels per world
+ * unit). Helpers consume plain float arrays, so the host feeds
+ * them from generated _data() columns (SoA) or an _at loop. */
+
+typedef struct {
+    float x, y;    /* world-space center of view */
+    float zoom;    /* pixels per world unit */
+} StrideCamera;
+
+static void stride_cam_to_screen(const StrideCamera *cam, int w, int h,
+                                 float wx, float wy, int *sx, int *sy) {
+    *sx = (int)(w * 0.5f + (wx - cam->x) * cam->zoom);
+    *sy = (int)(h * 0.5f + (wy - cam->y) * cam->zoom);
+}
+
+static void stride_fb_rect(StrideWindow *sw, int x0, int y0, int x1, int y1,
+                           int r, int g, int b) {
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+            stride_fb_point(sw, x, y, r, g, b);
+}
+
+/* Points at world (xs[i], ys[i]) for i in [0, n). */
+static void stride_fb_points(StrideWindow *sw, const StrideCamera *cam,
+                             const float *xs, const float *ys, size_t n,
+                             int r, int g, int b) {
+    for (size_t i = 0; i < n; i++) {
+        int sx, sy;
+        stride_cam_to_screen(cam, sw->w, sw->h, xs[i], ys[i], &sx, &sy);
+        stride_fb_point(sw, sx, sy, r, g, b);
+    }
+}
+
+/* Billboard: filled square of world half-extent `half` at (wx, wy). */
+static void stride_fb_billboard(StrideWindow *sw, const StrideCamera *cam,
+                                float wx, float wy, float half,
+                                int r, int g, int b) {
+    int x0, y0, x1, y1;
+    stride_cam_to_screen(cam, sw->w, sw->h, wx - half, wy - half, &x0, &y0);
+    stride_cam_to_screen(cam, sw->w, sw->h, wx + half, wy + half, &x1, &y1);
+    stride_fb_rect(sw, x0, y0, x1, y1, r, g, b);
+}
+
+/* ---- audio hook (S5): callback sink, no device bundled ----
+ * The host registers a callback that receives rendered int16
+ * blocks (write to a WAV file, an ALSA/OSS device, a ring buffer,
+ * ...). stride_audio_render pulls one block through the callback.
+ * This is the smallest working form: the game side never touches
+ * a device API, and headless tests can render to a file. */
+
+typedef void (*StrideAudioCallback)(void *ud, int16_t *frames, int nframes);
+
+typedef struct {
+    StrideAudioCallback cb;
+    void *ud;
+    int rate;      /* samples per second the callback renders at */
+} StrideAudio;
+
+static void stride_audio_init(StrideAudio *a, StrideAudioCallback cb,
+                              void *ud, int rate) {
+    a->cb = cb; a->ud = ud; a->rate = rate;
+}
+
+static void stride_audio_render(StrideAudio *a, int16_t *out, int nframes) {
+    if (a->cb) a->cb(a->ud, out, nframes);
+}
+
+/* Built-in tone source: sine wave at freq Hz (phase advances per
+ * sample; set freq=0 for silence). Callback-shaped for direct use. */
+typedef struct {
+    double phase;  /* 0..1 cycles */
+    double freq;   /* Hz */
+    double rate;   /* Hz sample rate */
+    double amp;    /* 0..1 */
+} StrideTone;
+
+static void stride_tone_fill(StrideTone *t, int16_t *frames, int nframes) {
+    for (int i = 0; i < nframes; i++) {
+        double s = sin(6.283185307179586 * t->phase) * t->amp;
+        long v = lrint(s * 32767.0);
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        frames[i] = (int16_t)v;
+        t->phase += t->freq / t->rate;
+        if (t->phase >= 1.0) t->phase -= 1.0;
+    }
+}
+
+static void stride_tone_callback(void *ud, int16_t *frames, int nframes) {
+    stride_tone_fill((StrideTone *)ud, frames, nframes);
+}
+
+/* ---- asset loaders (S5): whole-file + CSV numbers ---- */
+
+/* Binary-safe whole-file read; *out_len (if non-NULL) gets the byte
+ * count. Returns malloc'd buffer (free with free()) or NULL. */
+static uint8_t *stride_read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return NULL; }
+    buf[sz] = 0;
+    if (out_len) *out_len = (size_t)sz;
+    return buf;
+}
+
+/* Text read: NUL-terminated (binary content is the caller's
+ * problem; use stride_read_file for exact bytes). */
+static char *stride_read_text(const char *path) {
+    return (char *)stride_read_file(path, NULL);
+}
+
+/* Parse comma/whitespace separated doubles from text into out[]
+ * (at most cap). Returns count parsed, or -1 if the first token
+ * is not a number. Trailing garbage after >=1 number ends the
+ * parse (count returned). */
+static int stride_parse_csv(const char *text, double *out, int cap) {
+    int n = 0;
+    const char *p = text;
+    while (*p && n < cap) {
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        if (!*p) break;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) break;
+        out[n++] = v;
+        p = end;
+    }
+    if (n == 0) return -1;
+    return n;
+}
+
 #endif /* STRIDE_RUNTIME_H */
+

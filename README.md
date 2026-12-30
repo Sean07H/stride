@@ -944,6 +944,32 @@ and `--count`/`set_count` clamp to capacity.
   after a swap-remove the host relinks them (moved element's
   old index -> freed slot; dead target -> -1).
 
+## v1.14 — Runtime services (S5)
+
+`runtime/stride_runtime.h` grew the host-shell services the
+game loop needs (all header-only, X11 for the window parts):
+
+- Input snapshot: held/pressed keys, mouse position + buttons +
+  per-poll delta (`mdx/mdy`), quit flag. (Keyboard+mouse; there
+  is no standard X11 gamepad API, so gamepad stays host-side.)
+- Fixed-timestep accumulator (`StrideStepper`, spiral-of-death
+  cap) -- used by the windowed demo.
+- Camera + draw helpers: `StrideCamera` (center + zoom),
+  `stride_fb_points` / `stride_fb_billboard` / `stride_fb_rect`
+  fed from plain float arrays (host bridges from generated
+  `_data()` columns or `_at` loops).
+- Audio hook: callback sink (`StrideAudio` + render pull) with a
+  built-in sine `StrideTone`; no device bundled -- the callback
+  is the sink (WAV file in the demo, ALSA/OSS in a real shell).
+- Asset loaders: binary-safe whole-file read, NUL-terminated
+  text read, CSV double parser with count reporting.
+- Frame stats: library-mode kernels are timed wrappers;
+  `stride_stats_<k>_last_ms/_total_ms/_calls` + `stride_stats_reset()`
+  are exported per kernel.
+- Demo: `examples/lib_demo_services.c` verifies timers, loaders,
+  and the audio render (headless WAV check) plus, under Xvfb,
+  the camera/draw helpers.
+
 ## Files
 
 | Path | What it is |
