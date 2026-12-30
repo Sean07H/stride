@@ -362,3 +362,13 @@ so every re-save failed. macOS: round-4 sysctlbyname fix included
 fixes: `stream_replace_file()` (remove-then-rename on _WIN32) used at both
 sites; `<sys/types.h>` before `<sys/sysctl.h>` on darwin. Rerun pending --
 Windows/macOS boxes tick only on a fully green run.
+
+
+**Sixth CI run (2026-12-29): Windows GREEN ✓ (verified build), Linux GREEN;
+macOS still 64/1 `savegame_demo` builds.** The include-order fix was
+insufficient: stride_voxel.h's `_POSIX_C_SOURCE` hides darwin BSD types
+(`u_int`) regardless of include order, so `<sys/sysctl.h>` stays broken.
+Round-7 fix: removed the sysctlbyname path entirely -- where
+`_SC_NPROCESSORS_ONLN` is unavailable (darwin/MinGW) the async pool uses a
+modest default of 4 (capped at 8 regardless). Windows/macOS box ticks only
+when macOS also goes green.

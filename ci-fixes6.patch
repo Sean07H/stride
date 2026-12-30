@@ -1,0 +1,49 @@
+diff --git a/PLAN.md b/PLAN.md
+index 1185ab1..79cb763 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -362,3 +362,13 @@ so every re-save failed. macOS: round-4 sysctlbyname fix included
+ fixes: `stream_replace_file()` (remove-then-rename on _WIN32) used at both
+ sites; `<sys/types.h>` before `<sys/sysctl.h>` on darwin. Rerun pending --
+ Windows/macOS boxes tick only on a fully green run.
++
++
++**Sixth CI run (2026-12-29): Windows GREEN ✓ (verified build), Linux GREEN;
++macOS still 64/1 `savegame_demo` builds.** The include-order fix was
++insufficient: stride_voxel.h's `_POSIX_C_SOURCE` hides darwin BSD types
++(`u_int`) regardless of include order, so `<sys/sysctl.h>` stays broken.
++Round-7 fix: removed the sysctlbyname path entirely -- where
++`_SC_NPROCESSORS_ONLN` is unavailable (darwin/MinGW) the async pool uses a
++modest default of 4 (capped at 8 regardless). Windows/macOS box ticks only
++when macOS also goes green.
+diff --git a/runtime/stride_voxel.h b/runtime/stride_voxel.h
+index de7b3a3..3fc1710 100644
+--- a/runtime/stride_voxel.h
++++ b/runtime/stride_voxel.h
+@@ -36,10 +36,6 @@
+ #ifdef STRIDE_ASYNC_STREAMING
+ #include <pthread.h>
+ #include <unistd.h>
+-#if defined(__APPLE__)
+-#include <sys/types.h>  /* must precede sysctl.h (u_int/u_short) */
+-#include <sys/sysctl.h>
+-#endif
+ #endif
+ 
+ #ifndef STRIDE_WORLD_CHUNKS_X
+@@ -2642,13 +2638,9 @@ static void async_ensure_pool(void) {
+             exit(1);
+         }
+         if (!g_async_nthreads) {
+-#if defined(__APPLE__)  /* darwin headers lack _SC_NPROCESSORS_ONLN */
+-            int hw_np = 4; size_t hw_len = sizeof(hw_np);
+-            (void)sysctlbyname("hw.ncpu", &hw_np, &hw_len, NULL, 0);
+-            long np = hw_np;
+-#elif defined(_SC_NPROCESSORS_ONLN)
++#if defined(_SC_NPROCESSORS_ONLN)
+             long np = sysconf(_SC_NPROCESSORS_ONLN);
+-#else  /* other platforms (MinGW) lack the name; modest default */
++#else  /* darwin/MinGW lack the name; modest default (pool capped at 8) */
+             long np = 4;
+ #endif
+             g_async_nthreads = np > 0 ? (int)np : 2;
