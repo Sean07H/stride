@@ -1111,7 +1111,7 @@ The voxel world becomes playable from a host shell:
   C and the voxel play demo.
 - `--debug` builds (`-O0 -g`, no LTO) and `--emit-c` for gdb
   workflows on generated code; see `docs/DEBUGGING.md`.
-- `stride.py --version` (1.17.3), `CHANGELOG.md` with per-release
+- `stride.py --version` (1.19.0), `CHANGELOG.md` with per-release
   migration notes.
 - Docs: `docs/SPEC.md` (language + checker + gather/scatter
   contract + library API), `docs/TUTORIAL.md` (particles →

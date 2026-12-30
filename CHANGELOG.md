@@ -5,6 +5,64 @@ adds features (additive, generated-code compatible) and PATCH is
 fixes only. `stride.py --version` prints the current version.
 Save-file formats carry their own version (see SPEC.md).
 
+## 1.19.0 — 2026-12-29
+
+M6 continues: game-shell Anvil wiring + registry expansion.
+
+- Canonical block set grows 11 -> 35 ids (cobblestone,
+  deepslate, granite, diorite, andesite, sandstone, gravel,
+  clay, snow, ice, mossy cobblestone, stone bricks,
+  netherrack, soul sand, basalt, tuff, calcite, mud, podzol,
+  red sand, packed ice, bedrock, mycelium, coarse dirt) with
+  engine colors and procedural atlas tiles. The terrain
+  generator does not use them, so all goldens are unchanged.
+  stride_anvil.h maps these 1:1 (exact name round-trip for all
+  35 ids asserted in anvil_demo phase 4); lossy neighbours
+  (log/leaves/planks variants, lamps) unchanged.
+- Blockhaven interactive mode loads a vanilla region:
+  BLOCKHAVEN_ANVIL=<region.mca> (BLOCKHAVEN_ANVIL_RX/_RZ for
+  region coords) disables the procedural generator, applies
+  the region into the streaming window, recomputes sunlight,
+  and prints load stats. Game builds now define
+  STRIDE_NBT_WITH_ZLIB and link -lz (documented build lines
+  updated; windows CI installs mingw-w64-x86_64-zlib).
+- Suite: blockhaven build + selftest + Xvfb Anvil-load cells
+  (probe-skipped where X11/zlib are missing), 123 cells total
+  on this toolchain. Windows cross-build verified (no-zlib
+  variant locally; MSYS2 CI links real zlib).
+
+## 1.18.0 — 2026-12-29
+
+Blockhaven M6 (world compatibility) format layer — the game
+track now follows the Horizon model (see docs/GAME.md charter
+revision and MINECRAFT_DESIGN.md section 6):
+
+- New `runtime/stride_nbt.h`: complete NBT DOM, parser
+  (strict, depth/node-budgeted), and serializer for all 13 tag
+  types. Self-contained C11, no dependencies.
+- New `runtime/stride_anvil.h`: Anvil .mca region read/write
+  over the voxel grid -- sector headers, gzip/zlib/uncompressed
+  chunk payloads (LZ4 rejected), 1.16+ paletted sections
+  (LSB-first packed longs, 4-bit minimum, single-entry palette
+  without data), sky-light nibble import/export, and a
+  documented lossy mapping subset (11 canonical blocks exact,
+  ~40 vanilla neighbours mapped to nearest canonical, unknowns
+  counted and stoned). Direct sections and block properties
+  are counted/skipped pending the full registry. Optional zlib
+  via STRIDE_NBT_WITH_ZLIB (same pattern as runtime services).
+- New `tools/blockhaven_prepare.py`: Horizon-style asset
+  prepare -- hash-verifies objects from the player's own
+  launcher install against its asset index and stages them
+  into a local cache with a manifest. No network, no Mojang
+  files anywhere in repo/CI/releases.
+- `examples/anvil_demo.c` + suite cells (120 total): NBT
+  all-tag round-trip, synthetic vanilla chunk application
+  (independent packer), world->region->world checksum
+  round-trip, prepare staging + missing-object rejection.
+  Windows cross-build (MinGW, no-zlib) verified.
+
+Language/compiler unchanged; golden checksums unchanged.
+
 ## 1.17.3 — 2026-12-29
 
 Windows CI follow-up to 1.17.2 (the smoke build then compiled

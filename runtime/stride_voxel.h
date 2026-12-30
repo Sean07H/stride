@@ -75,7 +75,18 @@
 enum {
     BLOCK_AIR = 0, BLOCK_GRASS = 1, BLOCK_DIRT = 2, BLOCK_STONE = 3,
     BLOCK_WOOD = 4, BLOCK_LEAVES = 5, BLOCK_GLASS = 6, BLOCK_PLANKS = 7,
-    BLOCK_SAND = 8, BLOCK_BRICK = 9, BLOCK_LAMP = 10
+    BLOCK_SAND = 8, BLOCK_BRICK = 9, BLOCK_LAMP = 10,
+    /* M6 registry expansion (v1.19): common vanilla terrain blocks
+     * mapped 1:1 by stride_anvil.h; generator does not use them yet,
+     * so terrain goldens are unchanged. */
+    BLOCK_COBBLESTONE = 11, BLOCK_DEEPSLATE = 12, BLOCK_GRANITE = 13,
+    BLOCK_DIORITE = 14, BLOCK_ANDESITE = 15, BLOCK_SANDSTONE = 16,
+    BLOCK_GRAVEL = 17, BLOCK_CLAY = 18, BLOCK_SNOW = 19, BLOCK_ICE = 20,
+    BLOCK_MOSSY_COBBLE = 21, BLOCK_STONE_BRICKS = 22, BLOCK_NETHERRACK = 23,
+    BLOCK_SOUL_SAND = 24, BLOCK_BASALT = 25, BLOCK_TUFF = 26,
+    BLOCK_CALCITE = 27, BLOCK_MUD = 28, BLOCK_PODZOL = 29,
+    BLOCK_RED_SAND = 30, BLOCK_PACKED_ICE = 31, BLOCK_BEDROCK = 32,
+    BLOCK_MYCELIUM = 33, BLOCK_COARSE_DIRT = 34
 };
 
 typedef struct {
@@ -297,6 +308,30 @@ static void voxel_block_color_ids(int id, uint8_t *r, uint8_t *g, uint8_t *b) {
         case BLOCK_SAND:  *r = 219; *g = 206; *b = 158; break;
         case BLOCK_BRICK: *r = 150; *g = 97;  *b = 83;  break;
         case BLOCK_LAMP:  *r = 255; *g = 214; *b = 120; break;
+        case BLOCK_COBBLESTONE: *r = 112; *g = 112; *b = 112; break;
+        case BLOCK_DEEPSLATE:   *r = 86;  *g = 86;  *b = 94;  break;
+        case BLOCK_GRANITE:     *r = 152; *g = 118; *b = 112; break;
+        case BLOCK_DIORITE:     *r = 172; *g = 172; *b = 168; break;
+        case BLOCK_ANDESITE:    *r = 140; *g = 140; *b = 140; break;
+        case BLOCK_SANDSTONE:   *r = 216; *g = 206; *b = 162; break;
+        case BLOCK_GRAVEL:      *r = 132; *g = 126; *b = 122; break;
+        case BLOCK_CLAY:        *r = 162; *g = 167; *b = 182; break;
+        case BLOCK_SNOW:        *r = 240; *g = 244; *b = 246; break;
+        case BLOCK_ICE:         *r = 162; *g = 200; *b = 232; break;
+        case BLOCK_MOSSY_COBBLE:*r = 116; *g = 132; *b = 96;  break;
+        case BLOCK_STONE_BRICKS:*r = 122; *g = 122; *b = 122; break;
+        case BLOCK_NETHERRACK:  *r = 112; *g = 56;  *b = 52;  break;
+        case BLOCK_SOUL_SAND:   *r = 86;  *g = 66;  *b = 52;  break;
+        case BLOCK_BASALT:      *r = 92;  *g = 92;  *b = 98;  break;
+        case BLOCK_TUFF:        *r = 152; *g = 146; *b = 130; break;
+        case BLOCK_CALCITE:     *r = 226; *g = 226; *b = 222; break;
+        case BLOCK_MUD:         *r = 122; *g = 96;  *b = 76;  break;
+        case BLOCK_PODZOL:      *r = 112; *g = 86;  *b = 60;  break;
+        case BLOCK_RED_SAND:    *r = 192; *g = 112; *b = 70;  break;
+        case BLOCK_PACKED_ICE:  *r = 142; *g = 186; *b = 226; break;
+        case BLOCK_BEDROCK:     *r = 72;  *g = 72;  *b = 72;  break;
+        case BLOCK_MYCELIUM:    *r = 132; *g = 116; *b = 138; break;
+        case BLOCK_COARSE_DIRT: *r = 126; *g = 96; *b = 70;  break;
         default:          *r = 200; *g = 80;  *b = 200; break;
     }
 }

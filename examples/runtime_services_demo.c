@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     }
     /* JSON build + dump + reparse round-trip */
     StrideJson *out = stride_json_new_obj();
-    stride_json_obj_set(out, "title", stride_json_new_str("Blockhaven \"quoted\""));
+    stride_json_obj_set(out, "title", stride_json_new_str("Voxelith \"quoted\""));
     stride_json_obj_set(out, "count", stride_json_new_num(42.5));
     StrideJson *arr = stride_json_new_arr();
     stride_json_arr_push(arr, stride_json_new_num(1));
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
     StrideJson *back = stride_json_parse(dump);
     CHECK(back && stride_json_as_num(stride_json_obj_get(back, "count"), 0) == 42.5 &&
           strcmp(stride_json_as_str(stride_json_obj_get(back, "title"), "?"),
-                 "Blockhaven \"quoted\"") == 0, "json dump/reparse round-trip");
+                 "Voxelith \"quoted\"") == 0, "json dump/reparse round-trip");
     stride_json_free(back);
     stride_json_free(out);
 

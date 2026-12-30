@@ -443,6 +443,129 @@ there; rendering to a GPU is Horizon territory and Stride's next layer.
    disk-backed spill/saves landed in v1.7, both proven
    bit-identical to the sync path.
 
+
+## 6. Following Horizon's path at the game level (2026-12-29)
+
+Sections 1-5 mapped Horizon's *mesher/storage* techniques onto Stride's
+language guarantees; most are landed. This section records the follow-up
+research into Horizon as a *game project* -- how a from-scratch rewrite
+is organized, verified, and shipped -- and the path Voxelith follows
+to do the same for our own clean-room game. **Goal clarified 2026-12-29:** Voxelith aims at Horizon's model
+itself -- a clean-room reimplementation that is behaviorally,
+world-format, and protocol compatible with the real game, while
+shipping zero Mojang code or assets. Horizon's published model is
+the template: original code (LGPL), "ships no Minecraft files,"
+assets loaded at runtime from the player's own legally obtained
+copy through a hash-verifying prepare step (`horizon-prepare`
+over the user's install and server jar), Microsoft sign-in with
+an account that owns Java Edition, and a standing "NOT AN
+OFFICIAL MINECRAFT PRODUCT" disclaimer with no trademark use.
+That no-code/no-assets/no-trademark/real-auth combination is
+what makes behavioral replication from public documentation and
+black-box parity testing defensible; it is not a guarantee
+against objection, and the plan mirrors Horizon's public posture
+rather than claiming settled law. `docs/GAME.md` rules 3-4 and
+its non-goals were rewritten 2026-12-29 to say exactly this
+(superseding the earlier own-formats-only scope). Our parity
+oracle is two-tier: spec + golden checksums + CPU twins in CI
+(where no Mojang material may exist), plus differential runs
+against a locally obtained copy for compatibility subsystems,
+dev-only.
+
+### How Horizon is put together (from its docs)
+
+- **Three layers, CI-enforced.** Engine (vanilla rules/data), platform
+  (mod API, shader packs, controllers, dedicated-server extras),
+  Horizon product (launcher, branding, official servers). The rule is
+  strict and checked in CI (`tools/check_layers.py` against
+  `tools/layers.json`): engine depends only on engine; platform on
+  engine+platform; the product layer never depends on the engine, only
+  on the platform's public API. New features are routed to a layer by
+  rule, and "when lower code needs something from above, the lower
+  layer offers an extension point (trait/callback/registry) and the
+  higher layer plugs in." (`docs/layers.md`)
+- **Parity harnesses per feature area.** 300+ differential harnesses
+  (Java oracle vs Rust probe on identical inputs), one named check per
+  subsystem (`docs/architecture.md` maps each of the 40 hottest areas
+  to its files *and* its harness names). The runner selects affected
+  harnesses by changed files (`tools/parity.py --changed-files`), so
+  verification scales with the diff, not the whole suite.
+- **GPU-first renderer.** wgpu everywhere: Vulkan by default on
+  Linux/Windows, Metal on macOS, OpenGL as fallback. Recent perf work
+  is GPU-side: mesh-shader far-terrain draws (#22229) with a targeted
+  CPU column-reducer benchmark (#24682) to decide what stays on CPU,
+  TAA upscaling with a sharpness control, animated textures on GPU.
+- **The dedicated server is the engine, headless.** `horizon-client
+  --dedicated` ticks the same simulation at 20 TPS with gen/light on
+  the worker pool; the shipped server binary is a thin wrapper crate
+  that deliberately links no wgpu/window/audio crates, driven over a
+  control socket (TPS/MSPT percentiles, player/chunk status). Server
+  quality is its own benchmark suite (TPS/MSPT, RAM, startup) against
+  vanilla/Paper/Fabric+Lithium (`docs/server.md`).
+- **Worker scheduling respects the player.** Pools leave one core free
+  by default (#1778); structures build on workers instead of queueing;
+  fluid remeshing was profiled and deliberately left alone (3% of
+  load-time meshing) -- measure before optimizing.
+- **Benchmark discipline as a feature.** `tools/perf_bench.py`: same
+  machine/world/camera paths for every game, fresh world per run,
+  repeated runs reported as mean/std/95% CI, frame-time percentiles
+  with 1%/0.1% lows, RSS sampling, backend recorded with results
+  (`docs/benchmark.md`). Its clean-room shader-pack rewrite (from
+  public format docs only) mirrors our charter rule 3.
+- **Small-machine targets are roadmap items with measurements**:
+  Steam Deck / old Macs / 8 GB, battery mode caps FPS and workers,
+  render-scale upscaling for integrated GPUs (hub roadmap).
+
+### Translation: Horizon's path -> Voxelith's path
+
+| Horizon step | Voxelith equivalent | Status |
+| --- | --- | --- |
+| Engine/platform/product layers + CI layer check | Voxel runtime headers (engine) / host services subset (platform) / `game/blockhaven.c` (product). No checker yet | 🔜 M9 |
+| Parity harness per subsystem, changed-file selection | 116 suite cells (goldens, twins, rejects) + scripted game phases; no changed-file selector | ✅ core, 🔜 game determinism test in M9 |
+| wgpu GPU renderer (Vulkan default, mesh-first) | EGL/GLES packed-quad vertex-pulling path exists in demos (`stride_gpu_gl.h`, v1.6/v1.7); Voxelith still renders via the per-pixel DDA raycaster (M2 delivered on CPU) | 🔜 M8 |
+| Asset prepare from the user's own copy (ships no Minecraft files) | Procedural atlas today (fallback/selftest art); prepare step staging the player's textures/models/sounds is M6 | 🔜 M6 |
+| Play on vanilla servers (pinned-version protocol) | No protocol code yet; v1.17 TCP/UDP services are the transport | 🔜 M7 |
+| Dedicated server = headless engine + thin wrapper (vanilla clients join) | `BLOCKHAVEN_SELFTEST=1` scripted mode is the proto-headless engine | 🔜 M10 |
+| Worker pools leave a core free; budgeted streaming | Async streaming `tick(budget_ms)` + commit (v1.7); v1.17 service thread pool | ✅ |
+| Mod API owns its types; CI keeps engine types out | Stride `--lib` kernels + FFI + runtime services header are the natural mod surface; ABI not yet formalized as a stable platform API | 🔜 M11 |
+| perf_bench: fresh worlds, repeats, percentiles, RSS | `bench_vs_rust.py` (integrity + medians) and `tests/perf_smoke.py` gates | ✅ kernel-side; extend to game frames in M6 |
+| Native chunk codec/store (platform) | Disk spill + `STRWLD1` saves (v1.7) | ✅ |
+
+### Roadmap: M6-M9 (game track, after M1-M5)
+
+Defined in `docs/GAME.md` milestone sections. In Horizon's order --
+renderer, platform, server, mods -- adapted to our charter:
+
+- **M6 World compatibility** -- Anvil/NBT read-write over the section
+  grid, full blockstate registry (property tables extend today's
+  byte-ID palette), asset prepare step from the user's own copy
+  only (nothing Mojang in repo/CI/releases).
+  *Status: format layer v1.18.0; game-shell wiring and registry
+  expansion to 35 canonical blocks v1.19.0 (BLOCKHAVEN_ANVIL
+  interactive load, suite-verified); properties/direct sections,
+  LZ4 chunks, full registry, and real-world validation remain.*
+- **M7 Protocol client** -- pinned-version (26.4.1-class today)
+  vanilla-server join: Microsoft login, chunk sync, movement/
+  interaction parity subset; differential testing dev-only.
+- **M8 GPU mesh renderer** -- wire the packed-quad EGL/GLES path
+  (vertex pulling, fingerprint uploads) into Voxelith behind a
+  build flag; raycaster remains fallback and selftest renderer.
+- **M9 Platform formalization** -- publish the host-services header
+  as the stable platform API; add a layer checker to the suite
+  (engine headers include nothing game-side); land the deferred
+  seeded-replay determinism test for creatures (M4 leftover).
+- **M10 Compatible server** -- headless, same pinned protocol in
+  the server direction (vanilla clients join us), TPS/MSPT over a
+  control channel; no window/GPU linked.
+- **M11 Mod API** -- compiled Stride modules (`--lib` dyn pattern
+  already in the demos) loading against the M9 platform ABI;
+  shipped mods contain no Mojang material (charter rule 1).
+
+Content systems (fluids, crafting grid, circuit blocks) stay on the
+Later list in `GAME.md`; they slot in after the platform they would
+run on exists -- the same order Horizon built in (engine+platform
+first, content breadth second).
+
 ## Sources
 
 - Horizon repo & benchmark claims: <https://github.com/horizon-rust/horizon>
@@ -454,3 +577,6 @@ there; rendering to a GPU is Horizon territory and Stride's next layer.
 - Horizon hub roadmap (SIMD palette unpacking, SWAR, autotuning,
   border-change rebuilds, greedy meshing):
   <https://playhorizon.dev/hub>
+- Layer rules (engine/platform/product, CI check): <https://github.com/horizon-rust/horizon/blob/main/docs/layers.md>
+- Architecture map (area -> files -> parity harnesses): <https://github.com/horizon-rust/horizon/blob/main/docs/architecture.md>
+- Dedicated-server design (headless engine, TPS/MSPT): <https://github.com/horizon-rust/horizon/blob/main/docs/server.md>

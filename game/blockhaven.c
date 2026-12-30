@@ -1,4 +1,4 @@
-/* blockhaven.c -- Blockhaven (working title): clean-room voxel game
+/* blockhaven.c -- Voxelith (working title): clean-room voxel game
  * built on Stride (charter + milestones: docs/GAME.md).
  *
  * Original code/art only: no Minecraft/Mojang assets, names, or data.
@@ -7,6 +7,10 @@
  * Modes:
  *   BLOCKHAVEN_SELFTEST=1  scripted checks (the S6 play-demo
  *                          assertions; used by the test suite)
+ *   BLOCKHAVEN_ANVIL=<region.mca>  interactive: load a vanilla
+ *                          Anvil region (BLOCKHAVEN_ANVIL_RX/_RZ =
+ *                          region coords, default 0,0) instead of
+ *                          generating terrain
  *   default                interactive first-person game window
  *                          (Linux/X11, or Windows/Win32+GDI blit)
  *
@@ -19,8 +23,9 @@
  *   python3 stride.py compile examples/dyn.stride --lib -o dyn_lib
  *   gcc -O2 -std=c11 -I runtime -I. -DSTRIDE_STREAMING=1 \
  *       -DSTRIDE_QUAD_SMALL -DSTRIDE_GREEDY_MESH \
- *       game/blockhaven.c dyn_lib -o blockhaven -lm -pthread -fopenmp -lX11
- * Windows (MSYS2/MinGW): same, drop -lX11, add -lgdi32 -lwinmm.
+ *       game/blockhaven.c dyn_lib -o blockhaven -lm -pthread -fopenmp -lX11 -lz
+ * Windows (MSYS2/MinGW): same, drop -lX11, add -lgdi32 -lwinmm -lz
+ * (MSYS2 package mingw-w64-x86_64-zlib for the Anvil loader).
  */
 #define STRIDE_WORLD_CHUNKS_X 8
 #define STRIDE_WORLD_CHUNKS_Z 8
@@ -29,7 +34,10 @@
 #define STRIDE_STREAMING 1
 #define STRIDE_QUAD_SMALL 1
 #define STRIDE_GREEDY_MESH 1
+#define STRIDE_NBT_WITH_ZLIB 1  /* Anvil chunk compression; link -lz */
 #include "stride_voxel.h"
+#include "stride_nbt.h"
+#include "stride_anvil.h"  /* M6: BLOCKHAVEN_ANVIL region loading */
 #if !defined(_WIN32) && !defined(__MINGW32__)
 #include "stride_runtime.h"
 #else
@@ -103,14 +111,14 @@ static int bh_win_open(StrideWindow *sw, int w, int h, const char *title) {
         memset(&wc, 0, sizeof wc);
         wc.lpfnWndProc = bh_wndproc;
         wc.hInstance = inst;
-        wc.lpszClassName = L"BlockhavenWindow";
+        wc.lpszClassName = L"VoxelithWindow";
         if (!RegisterClassW(&wc)) { free(sw->fb); sw->fb = NULL; return 0; }
         class_registered = 1;
     }
     RECT rc;
     rc.left = 0; rc.top = 0; rc.right = w; rc.bottom = h;
     AdjustWindowRect(&rc, WS_OVERLAPPED | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    sw->hwnd = CreateWindowExW(0, L"BlockhavenWindow", L"Blockhaven",
+    sw->hwnd = CreateWindowExW(0, L"VoxelithWindow", L"Voxelith",
                                WS_OVERLAPPED | WS_SYSMENU | WS_MINIMIZEBOX,
                                CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
@@ -540,7 +548,7 @@ static int blockhaven_selftest(void) {
     /* Save/load + versioning. */
     check(voxel_save_version_supported(1u) == 1, "save v1 supported");
     check(voxel_save_version_supported(999u) == 0, "future save v999 rejected");
-    const char *save_path = "blockhaven.sav";
+    const char *save_path = "voxelith.sav";
     check(voxel_stream_save(save_path) == 1, "world save written");
     set_block_world(tx, ty, tz, BLOCK_STONE); /* scribble */
     check(get_block_world(tx, ty, tz) == BLOCK_STONE, "scribble applied");
@@ -554,10 +562,10 @@ static int blockhaven_selftest(void) {
         if (bytes && len > 12) {
             uint32_t v999 = 999u;
             memcpy(bytes + 8, &v999, 4); /* version field offset in SaveHeader */
-            FILE *f = fopen("blockhaven_v999.bin", "wb");
+            FILE *f = fopen("voxelith_v999.bin", "wb");
             check(f != NULL, "v999 fixture written");
             if (f) { fwrite(bytes, 1, len, f); fclose(f); }
-            check(voxel_stream_load("blockhaven_v999.bin") == 0,
+            check(voxel_stream_load("voxelith_v999.bin") == 0,
                   "v999 save rejected");
             check(get_block_world(tx, ty, tz) == BLOCK_AIR,
                   "rejected load leaves world untouched");
@@ -644,7 +652,7 @@ static int blockhaven_selftest(void) {
     return failures ? 1 : 0;
 }
 
-/* ================= Blockhaven game systems =================
+/* ================= Voxelith game systems =================
  * Seedable value-noise worldgen (hook into the streaming loader),
  * procedural textures, creatures/survival, textured renderer,
  * platform input/audio, and the game loop. Original code; see
@@ -832,7 +840,7 @@ static void bh_generate_section(Section *sec, int asx, int sy, int asz) {
 
 /* ---------- procedural textures (original art, generated) ---------- */
 /* bh_tex[block][face 0=side,1=top,2=bottom][y][x][rgb] */
-static uint8_t bh_tex[11][3][16][16][3];
+static uint8_t bh_tex[35][3][16][16][3];  /* ids 0..34 (M6 registry) */
 static void bh_tile_pixel(int id, int face, int x, int y, int *r, int *g, int *b) {
     float n = bh_fract01(bh_hash2(x, y, (uint32_t)(id * 977 + face * 131)));
     float n2 = bh_fract01(bh_hash2(x, y, (uint32_t)(id * 57 + face * 17 + 999)));
@@ -880,6 +888,84 @@ static void bh_tile_pixel(int id, int face, int x, int y, int *r, int *g, int *b
         R = (int)(225 + n * 30); G = (int)(180 + n * 30); B = (int)(85 + n * 40);
         if (n2 > 0.93f) { R = 255; G = 235; B = 170; }
         break;
+    case BLOCK_COBBLESTONE: case BLOCK_ANDESITE: case BLOCK_STONE_BRICKS:
+    case BLOCK_TUFF:
+        R = (int)(112 + n * 30); G = (int)(112 + n * 30); B = (int)(112 + n * 28);
+        if (n2 < 0.18f) { R -= 36; G -= 36; B -= 34; }
+        if (y % 4 == 3) { R -= 22; G -= 22; B -= 20; }
+        break;
+    case BLOCK_DEEPSLATE: case BLOCK_BASALT:
+        R = (int)(78 + n * 26); G = (int)(78 + n * 26); B = (int)(86 + n * 26);
+        if (y % 4 == 3) { R -= 18; G -= 18; B -= 16; }
+        break;
+    case BLOCK_BEDROCK:
+        R = (int)(62 + n * 42); G = (int)(62 + n * 42); B = (int)(62 + n * 42);
+        if (n2 < 0.3f) { R -= 26; G -= 26; B -= 26; }
+        break;
+    case BLOCK_GRANITE:
+        R = (int)(146 + n * 28); G = (int)(112 + n * 24); B = (int)(106 + n * 20);
+        if (n2 < 0.14f) { R -= 30; G -= 22; B -= 18; }
+        break;
+    case BLOCK_DIORITE:
+        R = (int)(168 + n * 26); G = (int)(168 + n * 26); B = (int)(164 + n * 24);
+        if (n2 < 0.10f) { R -= 28; G -= 28; B -= 26; }
+        break;
+    case BLOCK_SANDSTONE:
+        R = (int)(210 + n * 26); G = (int)(200 + n * 24); B = (int)(156 + n * 20);
+        if (y % 4 == 3 || y == 0) { R -= 30; G -= 28; B -= 22; }
+        break;
+    case BLOCK_GRAVEL:
+        R = (int)(124 + n * 34); G = (int)(118 + n * 32); B = (int)(114 + n * 30);
+        if (n2 < 0.2f) { R -= 34; G -= 32; B -= 30; }
+        else if (n2 > 0.82f) { R += 26; G += 24; B += 22; }
+        break;
+    case BLOCK_CLAY:
+        R = (int)(158 + n * 18); G = (int)(163 + n * 18); B = (int)(178 + n * 18);
+        break;
+    case BLOCK_SNOW:
+        R = (int)(236 + n * 14); G = (int)(240 + n * 12); B = (int)(244 + n * 10);
+        break;
+    case BLOCK_ICE: case BLOCK_PACKED_ICE:
+        R = (int)(150 + n * 36); G = (int)(192 + n * 34); B = (int)(226 + n * 26);
+        if (x == 0 || y == 0 || x == 15 || y == 15) { R = 205; G = 232; B = 250; }
+        break;
+    case BLOCK_MOSSY_COBBLE:
+        R = (int)(104 + n * 28); G = (int)(122 + n * 28); B = (int)(88 + n * 22);
+        if (n2 < 0.3f) { R -= 18; G -= 26; B -= 16; }
+        break;
+    case BLOCK_NETHERRACK:
+        R = (int)(104 + n * 30); G = (int)(50 + n * 18); B = (int)(46 + n * 16);
+        if (n2 < 0.16f) { R -= 26; G -= 14; B -= 12; }
+        break;
+    case BLOCK_SOUL_SAND:
+        R = (int)(82 + n * 24); G = (int)(62 + n * 20); B = (int)(48 + n * 16);
+        if (n2 < 0.07f) { R = 28; G = 20; B = 16; }
+        break;
+    case BLOCK_CALCITE:
+        R = (int)(222 + n * 16); G = (int)(222 + n * 16); B = (int)(218 + n * 14);
+        if (n2 < 0.12f) { R -= 20; G -= 20; B -= 18; }
+        break;
+    case BLOCK_MUD:
+        R = (int)(118 + n * 26); G = (int)(92 + n * 22); B = (int)(72 + n * 18);
+        if (n2 < 0.14f) { R -= 24; G -= 18; B -= 12; }
+        break;
+    case BLOCK_PODZOL:
+        R = (int)(108 + n * 26); G = (int)(82 + n * 20); B = (int)(58 + n * 16);
+        if (face == 1) { R = (int)(88 + n * 24); G = (int)(64 + n * 18); B = (int)(44 + n * 14); }
+        break;
+    case BLOCK_RED_SAND:
+        R = (int)(188 + n * 30); G = (int)(108 + n * 24); B = (int)(68 + n * 18);
+        if (n2 < 0.12f) { R -= 30; G -= 20; B -= 12; }
+        break;
+    case BLOCK_MYCELIUM:
+        if (face == 1) { R = (int)(126 + n * 26); G = (int)(110 + n * 22); B = (int)(132 + n * 22); }
+        else { R = (int)(112 + n * 26); G = (int)(90 + n * 22); B = (int)(58 + n * 16); }
+        break;
+    case BLOCK_COARSE_DIRT:
+        R = (int)(120 + n * 32); G = (int)(92 + n * 24); B = (int)(66 + n * 18);
+        if (n2 < 0.2f) { R -= 26; G -= 20; B -= 12; }
+        else if (n2 > 0.85f) { R += 22; G += 16; B += 10; }
+        break;
     default:
         R = G = B = 200;
         break;
@@ -893,7 +979,7 @@ static void bh_tile_pixel(int id, int face, int x, int y, int *r, int *g, int *b
     *r = R; *g = G; *b = B;
 }
 static void bh_make_tiles(void) {
-    for (int id = 0; id < 11; id++)
+    for (int id = 0; id < 35; id++)
         for (int face = 0; face < 3; face++)
             for (int y = 0; y < 16; y++)
                 for (int x = 0; x < 16; x++) {
@@ -1158,7 +1244,7 @@ static void render_game_view(StrideWindow *sw, const PlayState *s) {
                           : hit.dist >= 48.0f ? 0.3f
                           : 1.0f - (hit.dist - 20.0f) / 28.0f * 0.7f;
                 float m = shade * tint;
-                const uint8_t *tp = bh_tex[hit.block][face][ty][tx];
+                const uint8_t *tp = bh_tex[hit.block < 35 ? hit.block : 0][face][ty][tx];
                 r = (int)(tp[0] * m * vis + sr * (1.0f - vis));
                 g = (int)(tp[1] * m * vis + sg * (1.0f - vis));
                 b = (int)(tp[2] * m * vis + sb * (1.0f - vis));
@@ -1373,15 +1459,32 @@ int main(void) {
     bh_world_seed = seed_env ? (uint32_t)strtoul(seed_env, NULL, 10) : 1337u;
     bh_rand_state = bh_hash64((uint64_t)bh_world_seed ^ 0xD1B54A32D192ED03ULL);
     bh_make_tiles();
-    if (!voxel_world_init()) { printf("blockhaven: world init failed\n"); return 1; }
-    g_stream_gen_hook = bh_generate_section;
+    if (!voxel_world_init()) { printf("voxelith: world init failed\n"); return 1; }
+    const char *anvil_env = getenv("BLOCKHAVEN_ANVIL");
+    g_stream_gen_hook = anvil_env ? NULL : bh_generate_section;
     voxel_stream_init(64, 64);
     int loaded = 0;
-    {
-        FILE *f = fopen("blockhaven.sav", "rb");
-        if (f) { fclose(f); loaded = voxel_stream_load("blockhaven.sav"); }
+    if (!anvil_env) {
+        const char *save_path = "voxelith.sav";
+        FILE *f = fopen(save_path, "rb");
+        if (!f) { save_path = "blockhaven.sav"; f = fopen(save_path, "rb"); }  /* legacy */
+        if (f) { fclose(f); loaded = voxel_stream_load(save_path); }
     }
     voxel_stream_move_to(64, 64);
+    if (anvil_env) {
+        const char *rxe = getenv("BLOCKHAVEN_ANVIL_RX");
+        const char *rze = getenv("BLOCKHAVEN_ANVIL_RZ");
+        int arx = rxe ? atoi(rxe) : 0, arz = rze ? atoi(rze) : 0;
+        StrideAnvilStats ast;
+        int ok = stride_anvil_read_region(anvil_env, arx, arz, &ast);
+        printf("Voxelith: Anvil region %s (rx=%d rz=%d): %s, %d chunks, "
+               "%d sections, %d unknown entries, %d bad chunks\n",
+               anvil_env, arx, arz, ok ? "loaded" : "FAILED",
+               ast.chunks_loaded, ast.sections, ast.unknown_entries,
+               ast.bad_chunks);
+        fflush(stdout);
+        sunlight_full();
+    }
     PlayState s;
     memset(&s, 0, sizeof s);
     s.held_idx = 0;
@@ -1390,7 +1493,7 @@ int main(void) {
     bh_spawn_y = (float)(bh_ground_at(64, 64) + 1);
     bh_spawn_z = 64.5f;
     if (voxel_player_controller_init(&s.player, bh_spawn_x, bh_spawn_y, bh_spawn_z) == NULL) {
-        printf("blockhaven: player init failed\n");
+        printf("voxelith: player init failed\n");
         return 1;
     }
     for (int i = 0; i < 4; i++) {
@@ -1404,17 +1507,17 @@ int main(void) {
     StrideWindow sw;
     int opened;
 #if defined(_WIN32) || defined(__MINGW32__)
-    opened = bh_win_open(&sw, 640, 400, "Blockhaven");
+    opened = bh_win_open(&sw, 640, 400, "Voxelith");
 #else
-    opened = stride_window_open(&sw, 640, 400, "Blockhaven");
+    opened = stride_window_open(&sw, 640, 400, "Voxelith");
 #endif
     if (!opened) {
-        printf("blockhaven: could not open window (on Linux this needs an X11 DISPLAY)\n");
+        printf("voxelith: could not open window (on Linux this needs an X11 DISPLAY)\n");
         return 1;
     }
     const char *frames_env = getenv("BLOCKHAVEN_FRAMES");
     int frame_cap = frames_env ? atoi(frames_env) : -1;
-    printf("Blockhaven: WASD move, arrows look, Space jump, F fly, LMB break/attack, "
+    printf("Voxelith: WASD move, arrows look, Space jump, F fly, LMB break/attack, "
            "RMB place, 1-9/wheel block, E eat, T time, F5 save, F9 load, Esc quit\n");
     fflush(stdout);
     double last = bh_now_s();
@@ -1475,15 +1578,15 @@ int main(void) {
             bh_blip(90.0f, 0.25f);
         }
         if (in.save_key) {
-            if (voxel_stream_save("blockhaven.sav")) printf("blockhaven: saved\n");
-            else printf("blockhaven: save failed\n");
+            if (voxel_stream_save("voxelith.sav")) printf("voxelith: saved\n");
+            else printf("voxelith: save failed\n");
             fflush(stdout);
         }
         if (in.load_key) {
-            if (voxel_stream_load("blockhaven.sav")) {
+            if (voxel_stream_load("voxelith.sav") || voxel_stream_load("blockhaven.sav")) {
                 voxel_stream_move_to((int)floorf(s.player.body->x),
                                      (int)floorf(s.player.body->z));
-                printf("blockhaven: loaded\n");
+                printf("voxelith: loaded\n");
             }
             fflush(stdout);
         }
@@ -1501,7 +1604,7 @@ int main(void) {
         frames++;
         if (frame_cap >= 0 && frames >= frame_cap) break;
     }
-    printf("blockhaven: frames=%d placed=%d broken=%d food=%d hp=%d hunger=%d%s\n",
+    printf("voxelith: frames=%d placed=%d broken=%d food=%d hp=%d hunger=%d%s\n",
            frames, s.placed, s.broken, bh_food, bh_hp, bh_hunger,
            loaded ? " (loaded save)" : "");
 #if defined(_WIN32) || defined(__MINGW32__)

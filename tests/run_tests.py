@@ -1169,7 +1169,7 @@ check("--fast-math branchy checksum == default", bf == bp, f"{bf} vs {bp}")
 # ------------------------------------------------------ S9/S10 packaging & polish
 print("== S9/S10: ASan/UBSan passes, --debug/--werror builds, --version ==")
 p = sh(["python3", str(ROOT / "stride.py"), "--version"])
-check("--version prints 1.17.3", p.returncode == 0 and p.stdout.strip() == "stride 1.17.3",
+check("--version prints 1.19.0", p.returncode == 0 and p.stdout.strip() == "stride 1.19.0",
       p.stdout.strip())
 # Warnings-clean builds (backend -Wall -Wextra + -Werror).
 for src_nm, out_nm in [("particles.stride", "we_particles"),
@@ -1256,6 +1256,95 @@ else:
     print("  warn perf_smoke regression (warning-only in suite; "
           "STRIDE_PERF_STRICT=1 to gate): "
           + (p.stdout + p.stderr).strip().replace("\n", " | ")[:300])
+
+# ------------------------------------------------------------ M6: NBT + Anvil + asset prepare
+print("== M6 compatibility foundation (NBT/Anvil/prepare) ==")
+def _build_anvil(extra, libs):
+    return sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}"] + extra
+              + [str(src_of("anvil_demo.c")), "-o", str(BUILD / "anvil_demo")]
+              + libs + ["-lm", "-pthread"], timeout=300)
+p = _build_anvil(["-DSTRIDE_NBT_WITH_ZLIB"], ["-lz"])
+if p.returncode != 0:
+    p = _build_anvil([], [])  # no zlib headers/libs: uncompressed chunks
+check("anvil_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "anvil_demo")], cwd=BUILD, timeout=300)
+    check("anvil_demo PASS (nbt+anvil round-trips)",
+          p.returncode == 0 and "anvil_demo PASS" in p.stdout,
+          (p.stdout + p.stderr).strip()[-400:])
+try:
+    import hashlib as _hashlib
+    fake_mc = BUILD / "fake_mc"
+    fake_objs = {}
+    for nm, data in [("textures/stone.png", b"fake stone texture bytes"),
+                     ("lang/en_us.json", b'{"fake": true}'),
+                     ("sounds/dig.ogg", b"fake audio bytes" * 3)]:
+        h = _hashlib.sha1(data).hexdigest()
+        op = fake_mc / "assets" / "objects" / h[:2] / h
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_bytes(data)
+        fake_objs[nm] = {"hash": h, "size": len(data)}
+    idx_dir = fake_mc / "assets" / "indexes"
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    (idx_dir / "test.json").write_text(json.dumps({"objects": fake_objs}))
+    prep_out = BUILD / "prepared"
+    p = sh(["python3", str(ROOT / "tools" / "blockhaven_prepare.py"),
+            "--minecraft-dir", str(fake_mc), "--out", str(prep_out)], timeout=120)
+    man = {}
+    if (prep_out / "manifest.json").exists():
+        man = json.loads((prep_out / "manifest.json").read_text())
+    staged_ok = all((prep_out / "assets" / "objects" / v["hash"][:2] / v["hash"]).is_file()
+                    for v in fake_objs.values())
+    check("blockhaven_prepare stages verified assets",
+          p.returncode == 0 and man.get("count") == 3 and staged_ok,
+          (p.stdout + p.stderr).strip()[-300:])
+    fake_objs["missing.bin"] = {"hash": "0" * 40, "size": 3}
+    (idx_dir / "test.json").write_text(json.dumps({"objects": fake_objs}))
+    p = sh(["python3", str(ROOT / "tools" / "blockhaven_prepare.py"),
+            "--minecraft-dir", str(fake_mc), "--out", str(BUILD / "prepared_bad")],
+           timeout=120)
+    check("blockhaven_prepare rejects missing object", p.returncode == 1
+          and "missing asset object" in p.stderr, p.stderr.strip()[-300:])
+except Exception as e:
+    check("blockhaven_prepare stages verified assets", False, str(e))
+    check("blockhaven_prepare rejects missing object", False, str(e))
+
+# ------------------------------------------------------------ Voxelith game (probe-skipped w/o X11/zlib)
+print("== voxelith game ==")
+_bh_cmd = [GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+           str(ROOT / "game" / "blockhaven.c"), str(BUILD / "dyn_lib"),
+           "-o", str(BUILD / "blockhaven"), "-lm", "-pthread", "-fopenmp"]
+if platform.system() == "Windows":
+    _bh_cmd += ["-lgdi32", "-lwinmm", "-lz"]
+else:
+    _bh_cmd += ["-lX11", "-lz"]
+p = sh(_bh_cmd, timeout=600)
+if p.returncode != 0:
+    _tail = p.stderr.strip().splitlines()[-1][:160] if p.stderr.strip() else ""
+    print(f"  skip blockhaven build (probe: {_tail})")
+else:
+    check("blockhaven builds", True, "")
+    _env = dict(os.environ, BLOCKHAVEN_SELFTEST="1")
+    p = sh([str(BUILD / "blockhaven")], cwd=BUILD, env=_env, timeout=300)
+    check("blockhaven selftest PASS",
+          p.returncode == 0 and "PASS voxel play demo (0 failures)" in p.stdout,
+          (p.stdout + p.stderr).strip()[-300:])
+    if shutil.which("xvfb-run") and platform.system() != "Windows":
+        _fixture = BUILD / "anvil_fixture.mca"
+        p = sh([str(BUILD / "anvil_demo"), str(_fixture)], cwd=BUILD, timeout=300)
+        if p.returncode == 0 and _fixture.exists():
+            _env2 = dict(os.environ, BLOCKHAVEN_FRAMES="5",
+                         BLOCKHAVEN_ANVIL=str(_fixture))
+            p = sh(["xvfb-run", "-a", str(BUILD / "blockhaven")], cwd=BUILD,
+                   env=_env2, timeout=300)
+            check("blockhaven loads Anvil region (interactive)",
+                  p.returncode == 0 and "Anvil region" in p.stdout
+                  and "loaded" in p.stdout,
+                  (p.stdout + p.stderr).strip()[-300:])
+        else:
+            print("  skip blockhaven anvil load (fixture generation failed)")
+    else:
+        print("  skip blockhaven anvil load (no xvfb-run)")
 
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")

@@ -1,9 +1,16 @@
-# Blockhaven (working title) — clean-room voxel game in Stride
+# Voxelith — clean-room Minecraft-compatible voxel game in Stride
 
-An original voxel sandbox game built on Stride, inspired by the
-genre's core mechanics (block worlds, breaking/placing, chunk
-streaming). This is **not** Minecraft, and is not affiliated with
-Mojang or Microsoft.
+A clean-room reimplementation of Minecraft: Java Edition's
+gameplay, built on Stride the same way Horizon (the Rust rewrite)
+is built: original code only, zero Mojang code or assets shipped,
+saved worlds and servers compatible with the real game, and all
+textures/models/sounds loaded at runtime from the player's own
+legally obtained Minecraft copy. This project is not affiliated
+with Mojang or Microsoft and must never imply it is. (Goal
+clarified 2026-12-29; earlier drafts scoped compatibility out —
+superseded. See `MINECRAFT_DESIGN.md` §6.) Renamed from the
+Blockhaven working title on 2026-12-29 (the `BLOCKHAVEN_*` env
+vars keep their names for script compatibility).
 
 ## Clean-room rules (hard rules, no exceptions)
 
@@ -17,16 +24,28 @@ Mojang or Microsoft.
 2. **No copied identity.** No "Minecraft" name/logo or trademarked
    block/mob/item proper nouns, and no trade dress imitating the
    game's UI/art. Original names throughout (e.g. working title
-   *Blockhaven*; blocks get original names).
-3. **Mechanics from our own specs.** Systems are implemented from
-   this repo's docs (`SPEC.md`, `MINECRAFT_DESIGN.md` research
-   notes) and observed genre behavior — not translated from vanilla
+   *Voxelith*; blocks get original names).
+3. **Mechanics from specs and observation, never from source.**
+   Systems are implemented from this repo's docs (`SPEC.md`,
+   `MINECRAFT_DESIGN.md`), public format/protocol documentation,
+   and black-box observation — including differential/parity
+   testing against a legally obtained copy of the game run
+   locally (Horizon's parity-harness method). Never from
+   decompiled or leaked source, and never translated from vanilla
    code structure. External technique references (papers, engine
    PR descriptions) are recorded in `MINECRAFT_DESIGN.md` §Sources;
    a technique description is not code.
-4. **Own formats.** Our own save format (`STRWLD1`, already in the
-   voxel runtime). No compatibility target with Minecraft worlds,
-   servers, or protocols in v1 — that is a deliberate non-goal.
+4. **Compatibility is the target; Mojang material never ships.**
+   Worlds and servers must be compatible with the real game
+   (Anvil saves; the pinned-version network protocol — see
+   milestones). The repo, CI, and releases contain **no** Mojang
+   code, assets, data files, or text. Like Horizon, the game
+   requires the player's own Minecraft: Java Edition copy: a
+   prepare step locates the user's installation, verifies and
+   stages what it needs (textures, models, sounds, registry data)
+   into a local cache, and the game loads assets only from there.
+   `STRWLD1` stays as an internal/test format; Anvil is the
+   compatibility save format.
 5. **Evidence discipline.** Milestones below tick only with
    build/run evidence (suite cells, checksums, windowed frames),
    same as `PLAN.md`.
@@ -45,12 +64,21 @@ Mojang or Microsoft.
   hybrid entities/bullets vs the voxel grid, save/load round-trip.
   Linked against a `--lib` build, the same embedding pattern as
   the library demos.
+- **Compatibility layer (M6/M7)** — Anvil region/NBT reader-writer,
+  the full blockstate registry (state IDs + per-type property
+  tables; today sections store byte block IDs, so this extends
+  the palette model — Stride's compile-time property tables
+  absorb it), and `mc_protocol` (pinned-version login, chunk and
+  entity packets) in the C host. Asset preparation mirrors
+  Horizon's `horizon-prepare`: hash-verify and stage from the
+  user's install; nothing Mojang-derived enters git or CI.
 - **Renderer tiers** — today: X11 software framebuffer demos plus
   the EGL/GLES2 backend landed in v1.6/v1.7 (palette shader with
   AO, vertex pulling from packed quads, fingerprint-keyed
   per-section uploads, dirty-range updates, X11/EGL window).
-  M2 wires a textured, procedurally generated atlas into the
-  windowed path.
+  M2 wired a textured, procedurally generated atlas into the
+  windowed path (still the fallback/selftest art); compatibility
+  mode (M6) loads the player's own textures via the prepare step.
 - **Platform** — Linux/X11 first (current host). M5 replaces/
   augments the shell with an SDL2-class host layer so Windows and
   macOS get real GUI builds (today their CI runs the CPU suite
@@ -135,20 +163,109 @@ GetAsyncKeyState input, waveOut synthesized blips). Windows
 (`x86_64-windows-gnu`), imports verified (USER32/GDI32/WINMM/
 KERNEL32/UCRT); not yet run on a physical Windows machine.
 macOS host and CI game cells still pending. Also fixed en route:
-portable kernel timers in codegen + runtime headers
-(`timespec_get` on `_WIN32`) — MSVC-class headers lack
-`CLOCK_MONOTONIC`; suite remains 82/82.
+portable kernel timers in codegen + runtime headers (Win32
+realtime via `GetSystemTimeAsFileTime` since v1.17.3 — MSVCRT
+exports no `timespec_get`); suite remains green (116 cells at
+v1.17.3).
 
-### Later (only after M1–M5 are green)
+### M6 — World compatibility (Anvil)
+Read and write real saves: NBT parser/serializer (host services),
+Anvil region (MCA) reader/writer over the section grid, and the
+full blockstate registry (property tables per block type; states
+beyond our current byte IDs). Asset prepare step: locate a user
+Minecraft install, hash-verify and stage textures/models/sounds
+locally (nothing Mojang ever enters the repo or CI).
+*Acceptance:* open a vanilla-generated test world (generated
+locally from the user's copy, never committed) and round-trip:
+load -> save -> reload with section checksums equal to the
+pre-save state; play-demo phases pass on the converted world.
+
+*Status 2026-12-29:* IN PROGRESS — format layer landed (v1.18.0):
+`runtime/stride_nbt.h` (complete NBT DOM/parser/serializer),
+`runtime/stride_anvil.h` (region read/write, 1.16+ palette
+packing, sky-light import, lossy vanilla-name mapping subset
+with unknown-entry counting), `tools/blockhaven_prepare.py`
+(hash-verified asset staging from the player's install), and
+`examples/anvil_demo.c` + suite cells. Game-shell wiring landed
+(v1.19.0): `BLOCKHAVEN_ANVIL=<region.mca>` loads a vanilla
+region into the streaming window in interactive mode (fixture-
+verified under Xvfb; suite cells build+selftest+load, probe-
+skipped where X11/zlib are unavailable), and the canonical
+block set grew to 35 ids (common vanilla terrain mapped 1:1).
+Remaining for full M6 acceptance: blockstate properties and
+direct sections, LZ4 chunk compression, the full registry
+beyond the terrain subset, and validation against a real
+locally generated vanilla world (dev-only per rule 3).
+
+### M7 — Protocol compatibility (client, pinned version)
+Join a real vanilla server of the pinned version (target: the
+current stable at milestone start — 26.4.1 today, as Horizon):
+Microsoft-account login, chunk sync into the section grid,
+movement/collision parity, block interaction packets,
+keepalive/time/chat subset. Parity via differential runs against
+a local vanilla server (dev-only, rule 3), never in CI artifacts.
+*Acceptance:* scripted client session on a local vanilla server:
+login, terrain streams, move + break/place round-trip observed
+server-side, clean disconnect; synced-section checksums ==
+server's.
+
+### M8 — GPU mesh renderer
+Wire the packed-quad EGL/GLES path (vertex pulling, fingerprint
+uploads; `runtime/stride_gpu_gl.h`, landed for the demos in
+v1.6/v1.7) into the game behind a build flag. The software DDA
+raycaster stays as fallback and as the selftest renderer.
+*Acceptance:* windowed GPU frames under Xvfb/llvmpipe with a
+stable frame hash; mesh coverage checksum unchanged vs the CPU
+mesher; streaming window follows the player on the GPU path.
+Windows GPU (WGL) follows the Linux path; not in M8 acceptance.
+
+### M9 — Platform formalization
+Publish the host-services subset of `runtime/stride_runtime.h` as
+the stable platform API (the layer mods and the server build on),
+add a suite layer check (engine headers include nothing
+game-side; the game includes platform/engine downward only), and
+land the seeded-replay determinism test for creatures deferred
+from M4. Research basis: Horizon `docs/layers.md` (see
+`MINECRAFT_DESIGN.md` §6).
+*Acceptance:* layer check cell green; replay test asserts
+identical stdout across two seeded runs; services demo builds
+against the published subset only.
+
+### M10 — Compatible server
+Headless server speaking the same pinned protocol, so real
+vanilla clients can join it (the reverse direction of M7, as in
+Horizon's SMP): the same simulation as the game, no window/GPU
+linked, TPS/MSPT reported over a control channel.
+*Acceptance:* vanilla client joins our server; terrain and edits
+sync both ways; loopback checksum equality between server and
+two clients.
+
+### M11 — Mod API
+Compiled Stride modules (the `--lib` dynamic pattern already
+proven in `lib_demo_dyn`) load against the M9 platform ABI:
+kernels and services calls only, documented surface. Mods we
+ship contain no Mojang material (clean-room rule 1); asset mods
+load from the user's copy via the M6 prepare path only.
+*Acceptance:* a demo mod module loads at runtime, moves a
+creature or alters terrain via ABI calls, and the suite cell
+verifies checksums with and without it loaded.
+
+### Later (content track, after the platform exists)
 Crafting grid, fluids, circuit blocks (redstone-analog, original
-rules), original multiplayer protocol, mod API. Each gets its own
-milestone section here before work starts.
+rules). Each gets its own milestone section here before work
+starts, per the rule above.
 
 ## Non-goals (v1)
 
-- Compatibility with Minecraft worlds, servers, protocols, or mods
-- Any Mojang assets, names, or branding
-- Exact behavioral parity with vanilla (bugs included)
+- Shipping or embedding any Mojang code, assets, or data files
+  (user's own copy at runtime only — rule 4)
+- Using the Minecraft name/logo/trade dress, or implying official
+  status; required disclaimer: NOT AN OFFICIAL MINECRAFT PRODUCT
+- Bypassing Microsoft ownership authentication (no cracked or
+  offline-account backdoors; sign in like Horizon does)
+- Shipping extracted registry/protocol tables as copied data
+  files — interface facts are implemented from public format and
+  protocol documentation (rule 3)
 
 ## Getting started today
 
