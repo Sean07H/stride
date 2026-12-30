@@ -134,7 +134,27 @@ static int stride_gpu_tex_upload(StrideGpuTex *t, size_t count, GLenum ifmt,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     stride_gpu_drain_errors();
-    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, data);
+    /* Allocate the padded W*H texture empty, then upload row by row:
+       passing a count-sized buffer to glTexImage2D makes the driver
+       read W*H texels -- past the allocation when count < W*H (latent
+       heap over-read, ASan-visible). Rows upload only real elements. */
+    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, NULL);
+    if (data) {
+        const uint8_t *base = (const uint8_t *)data;
+        size_t comp = (type == GL_FLOAT || type == GL_INT || type == GL_UNSIGNED_INT) ? 4
+                    : (type == GL_HALF_FLOAT || type == GL_SHORT || type == GL_UNSIGNED_SHORT) ? 2
+                    : 1;
+        size_t ncomp = (fmt == GL_RGBA) ? 4 : (fmt == GL_RG || fmt == GL_RG_INTEGER) ? 2 : 1;
+        size_t elem = comp * ncomp;
+        for (int y = 0; y < h; y++) {
+            size_t row_start = (size_t)y * (size_t)w;
+            if (row_start >= count) break;
+            size_t row_elems = count - row_start;
+            if (row_elems > (size_t)w) row_elems = (size_t)w;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, (int)row_elems, 1, fmt, type,
+                            base + row_start * elem);
+        }
+    }
     if (glGetError() != GL_NO_ERROR) return 0;
     t->count = count;
     t->w = w;

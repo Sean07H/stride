@@ -791,6 +791,53 @@ bf = fmt(runj(build(write_src("branchy.stride", BRANCHY), "branchy_fm", "--fast-
 bp = fmt(runj(build(write_src("branchy.stride", BRANCHY), "branchy_pl"))["checksum"])
 check("--fast-math branchy checksum == default", bf == bp, f"{bf} vs {bp}")
 
+# ------------------------------------------------------ S9/S10 packaging & polish
+print("== S9/S10: ASan/UBSan passes, --debug/--werror builds, --version ==")
+p = sh(["python3", str(ROOT / "stride.py"), "--version"])
+check("--version prints 1.14.0", p.returncode == 0 and p.stdout.strip() == "stride 1.14.0",
+      p.stdout.strip())
+# Warnings-clean builds (backend -Wall -Wextra + -Werror).
+for src_nm, out_nm in [("particles.stride", "we_particles"),
+                       ("scatter.stride", "we_scatter"),
+                       ("minecraft.stride", "we_minecraft")]:
+    exe = build(src_of(src_nm), out_nm, "--werror")  # build() asserts success
+    check(f"--werror build clean: {src_nm}", exe.exists())
+# Debug build: same checksum as plain at identical args.
+dbg = build(src_of("particles.stride"), "dbg_particles", "--debug")
+plain = build(src_of("particles.stride"), "plain_particles")
+cd = fmt(runj(dbg, "--count", "100000", "--iters", "5")["checksum"])
+cp = fmt(runj(plain, "--count", "100000", "--iters", "5")["checksum"])
+check("--debug checksum == plain", cd == cp, f"{cd} vs {cp}")
+# ASan/UBSan passes on generated C + the voxel play demo.
+def asan_case(name, gen_src, run_args, extra_gcc=None, extra_srcs=None):
+    gen_c = BUILD / f"{name}.c"
+    p = sh(["python3", str(ROOT / "stride.py"), "compile", str(gen_src),
+            "--emit-c", str(gen_c), "-o", str(BUILD / f"{name}_plain")], cwd=ROOT)
+    if p.returncode != 0:
+        check(f"ASan {name}: stride emit-c", False, p.stderr[-300:]); return
+    exe = BUILD / f"{name}_asan"
+    srcs = extra_srcs if extra_srcs else [str(gen_c)]
+    p = sh(["gcc", "-O1", "-g", "-std=c11", "-fsanitize=address,undefined",
+            "-fopenmp", f"-I{ROOT / 'runtime'}", f"-I{BUILD}", "-DSTRIDE_PARALLEL=1",
+            "-DSTRIDE_SIMD=1", "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL",
+            "-DSTRIDE_GREEDY_MESH", *srcs, "-o", str(exe), "-lm", "-pthread",
+            *(extra_gcc or [])])
+    if p.returncode != 0:
+        check(f"ASan {name} builds", False, p.stderr[-300:]); return
+    p = sh([str(exe), *run_args], timeout=600)
+    clean = ("AddressSanitizer" not in p.stderr and "runtime error:" not in p.stderr)
+    check(f"ASan/UBSan clean: {name}", p.returncode == 0 and clean,
+          (p.stdout + p.stderr).strip()[-300:])
+asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
+asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
+asan_case("voxelplay", src_of("particles.stride"), [],
+          extra_gcc=["-lX11"],
+          extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
+
+# Perf-regression smoke (loose 2x gate vs committed baseline; see file).
+p = sh(["python3", str(ROOT / "tests" / "perf_smoke.py")], timeout=600)
+check("perf_smoke within 2x baseline", p.returncode == 0, (p.stdout + p.stderr).strip()[:300])
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):

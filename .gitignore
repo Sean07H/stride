@@ -13,3 +13,17 @@ voxel_rust
 particles_fast
 lib_demo
 lib_demo_gl
+
+# generated library-mode artifacts (rebuilt by stride.py --lib)
+/dyn_lib
+/dyn_lib.h
+/broadphase_lib
+/broadphase_lib.h
+/particles_lib
+/particles_lib.a
+/particles_lib.h
+/particles_fast
+/particles_fast_check
+/particles_aos
+/gmon.out
+/gpu_preview.ppm

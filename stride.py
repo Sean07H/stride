@@ -41,6 +41,9 @@ C_TYPES = {
     "u64": "uint64_t",
 }
 
+STRIDE_VERSION = "1.14.0"
+
+
 FUNCTIONS = {
     "sqrt": "sqrtf",
     "fabs": "fabsf",
@@ -1830,9 +1833,19 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         hot_names = {f.name for f in hot_fields}
         lines.append(f"static size_t g_{ent.name}_count = {ent.count}ULL;")
         lines.append(f"static size_t g_{ent.name}_capacity = {(ent.capacity or ent.count)}ULL;")
+        _idxf = set()
+        for _kk in prog.kernels:
+            if kernel_entity(prog, _kk).name != ent.name:
+                continue
+            for _t, _o, _e, _x in _kk.statements:
+                for _s, _p in re.findall(r"(\w+)\s*\[\s*(\w+)\s*\[\s*i\s*\]\s*\]", _e):
+                    _idxf.add(_p)
+                if _x:
+                    _idxf.add(_x)
         for f in ent.fields:
             lines.append(f"static uint64_t g_stride_gen_{ent.name}_{f.name} = 1;  /* validation caching (S8) */")
-            lines.append(f"static uint64_t g_stride_vgen_{ent.name}_{f.name} = 0;")
+            if f.name in _idxf:
+                lines.append(f"static uint64_t g_stride_vgen_{ent.name}_{f.name} = 0;")
         for f in ent.fields:
             lines.append(f"static {C_TYPES[f.type]} *restrict g_{prefix}{f.name};")
         if hot_fields:
@@ -1925,7 +1938,7 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
                     reads_e.add(p)
         index_only[ent.name] = {f.name for f in ent.fields
                                 if f.name in reads_e and f.type in ("i32", "u32") and f.name not in targets_e}
-    lines.append("static uint64_t g_stride_validation_scans;")
+    lines.append("static uint64_t g_stride_validation_scans __attribute__((unused));")
     lines.append("static void stride_bump_all_gens(void) {")
     for ent in ents:
         for f in ent.fields:
@@ -1941,7 +1954,8 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         for idx, f in enumerate(ent.fields):
             salt = (idx + 1) * 0x9E3779B1
             lines.append(f"    for (size_t i = 0; i < {cn}; i++) {{")
-            lines.append(f"        uint32_t h = rnd_u32((uint32_t)i * 2654435761u ^ {salt}u);")
+            if f.name not in index_only[ent.name]:
+                lines.append(f"        uint32_t h = rnd_u32((uint32_t)i * 2654435761u ^ {salt}u);")
             if f.name in index_only[ent.name]:
                 rhs = f"({C_TYPES[f.type]})i"  # identity permutation
             elif f.type in ("f16", "f32", "f64"):
@@ -2071,6 +2085,8 @@ class Variant:
     tile: int = 0                  # cache-blocking tile (elements); 0 = untiled
     gpu_compute: bool = False      # GPU offload of entity kernels (ES transform feedback)
     fast_math: bool = False        # -ffast-math (opt-in; may break bit-exactness)
+    debug: bool = False            # -O0 -g, no LTO (gdb-friendly generated code)
+    werror: bool = False           # -Werror (warnings-clean gate)
 
     def label(self) -> str:
         base = f"p{int(self.parallel)}_s{int(self.simd)}_u{self.unroll}"
@@ -2105,9 +2121,16 @@ class Variant:
         return defs
 
     def compiler_flags(self) -> list[str]:
+        if self.debug:
+            flags = ["-g", f"-march={self.march}"]
+            if self.werror:
+                flags.append("-Werror")
+            return flags
         flags = [f"-march={self.march}", "-mtune=native"]
         if self.fast_math:
             flags.append("-ffast-math")
+        if self.werror:
+            flags.append("-Werror")
         if self.unroll:
             flags += [
                 "-funroll-loops",
@@ -2138,8 +2161,8 @@ def compile_c(c_path: Path, out_path: Path, variant: Variant, cc: str, extra_lib
     if variant.gpu_compute:
         libs += ["-l:libEGL.so.1", "-l:libGLESv2.so.2"]
     cmd = [
-        cc, "-O3", "-std=c11",
-        "-Wall", "-Wextra", "-fopenmp", *(["-flto"] if lto else []),
+        cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
+        "-Wall", "-Wextra", "-fopenmp", *(["-flto"] if lto and not variant.debug else []),
         "-I", str(runtime_dir),
         *variant.defines(),
         *variant.compiler_flags(),
@@ -2161,7 +2184,7 @@ def compile_lib(c_path: Path, out_path: Path, variant: Variant, cc: str) -> None
     runtime_dir = Path(__file__).resolve().parent / "runtime"
     obj_path = out_path.parent / (out_path.stem + "_libobj.o")
     cmd = [
-        cc, "-O3", "-std=c11",
+        cc, ("-O0" if variant.debug else "-O3"), "-std=c11",
         "-Wall", "-Wextra", "-fopenmp",
         "-I", str(runtime_dir),
         *variant.defines(),
@@ -2393,6 +2416,9 @@ def autotune_voxel(
 # --------------------------------------------------------------------------
 
 def main(argv: list[str]) -> int:
+    if "--version" in argv:
+        print(f"stride {STRIDE_VERSION}")
+        return 0
     parser = argparse.ArgumentParser(prog="stride", description="Stride compiler v0.1")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2404,6 +2430,8 @@ def main(argv: list[str]) -> int:
     c.add_argument("--tune", action="store_true", help="autotune build variants")
     c.add_argument("--pgo", action="store_true", help="profile-guided build: instrumented run, then optimized rebuild")
     c.add_argument("--fast-math", action="store_true", help="add -ffast-math (opt-in: can change FP results; huge wins on select-heavy kernels)")
+    c.add_argument("--debug", action="store_true", help="debug build: -O0 -g, no LTO (for gdb on generated code)")
+    c.add_argument("--werror", action="store_true", help="treat backend warnings as errors")
     c.add_argument("--tune-count", type=int, default=1_000_000)
     c.add_argument("--tune-iters", type=int, default=20)
     c.add_argument("--tune-reps", type=int, default=5, help="repetitions per variant for --tune on voxel programs")
@@ -2480,6 +2508,8 @@ def main(argv: list[str]) -> int:
                 tile=args.tile,
                 gpu_compute=args.gpu_compute,
                 fast_math=args.fast_math,
+                debug=args.debug,
+                werror=args.werror,
             )
             compile_lib(c_path, out_path, lib_variant, args.cc)
             header_path = out_path.with_suffix(".h") if out_path.suffix == ".a" else out_path.with_name(out_path.name + ".h")
@@ -2504,6 +2534,8 @@ def main(argv: list[str]) -> int:
                 tile=args.tile,
                 gpu_compute=args.gpu_compute,
                 fast_math=args.fast_math,
+                debug=args.debug,
+                werror=args.werror,
             )
             if args.pgo:
                 compile_c_pgo(c_path, out_path, variant, args.cc, gpu_libs)

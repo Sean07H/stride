@@ -1049,6 +1049,32 @@ The voxel world becomes playable from a host shell:
   Mesa llvmpipe here; the resident compute backend with TF
   fallback already ships), LLVM IR backend and BOLT post-link
   layout (no clang/llvm-bolt toolchain present).
+- Hotfix found in passing: `stride_gpu_tex_upload` now uploads
+  row-wise — passing a count-sized buffer to `glTexImage2D`
+  over-reads the padded W*H allocation (ASan heap-buffer-overflow,
+  intermittent segfaults on page boundaries in the lowered
+  scatter path; fixed for all GPU field uploads).
+
+## v1.14 — Packaging & polish (S9/S10)
+
+- One-command build: `./build.sh` (tool checks, smoke checksum,
+  full suite) — verified from a clean tree with no `.git` and no
+  prebuilt artifacts (89/89). `.github/workflows/ci.yml` runs it
+  on Ubuntu across gcc-12/13/14 (not executed from this sandbox).
+- Warnings-clean gate: `--werror` (particles, scatter, minecraft
+  build clean — fixed the unused-variable/field-generation and
+  header unused-function warnings that hiding gcc stderr had
+  masked), plus ASan/UBSan passes in the suite over generated
+  C and the voxel play demo.
+- `--debug` builds (`-O0 -g`, no LTO) and `--emit-c` for gdb
+  workflows on generated code; see `docs/DEBUGGING.md`.
+- `stride.py --version` (1.14.0), `CHANGELOG.md` with per-release
+  migration notes.
+- Docs: `docs/SPEC.md` (language + checker + gather/scatter
+  contract + library API), `docs/TUTORIAL.md` (particles →
+  stencil → dynamic game → voxel game), `docs/DEBUGGING.md`,
+  `docs/PORTING.md` (Windows/macOS status: documented intent
+  via MinGW-w64/Homebrew libomp, not yet verified builds).
 
 ## Files
 
@@ -1083,6 +1109,15 @@ The voxel world becomes playable from a host shell:
 | `examples/physics_demo.c` | Physics arena + streaming-walk tests, both flavors (v1.8) |
 | `examples/lib_demo.c` | Library-mode embedding demo: host loop drives kernels (v1.13) |
 | `PLAN.md` | Master plan toward a game-creation language (checklists + percentages) |
+| `build.sh` | One-command build + test from a clean checkout |
+| `CHANGELOG.md` | Semver-ish release history + migration notes |
+| `docs/SPEC.md` | Language specification (grammar, checker, gather/scatter contract, library API) |
+| `docs/TUTORIAL.md` | Tutorial arc: particles → stencil → dynamic game → voxel game |
+| `docs/GALLERY.md` | Three runnable mini-programs (sim toy, entity game, voxel builder) |
+| `docs/DEBUGGING.md` | `--emit-c`/`--debug` gdb workflow, profiling, sanitizers |
+| `docs/PORTING.md` | Windows/macOS porting status and toolchain caveats |
+| `docs/SUPEROPT.md` | Codegen-flag experiments (fast-math study, PGO retest) |
+| `editors/` | VS Code TextMate grammar + install notes |
 
 ## Limitations & roadmap
 

@@ -307,7 +307,7 @@ static void mark_sec_dirty(int sx, int sy, int sz) {
     g_sec_dirty[sec_offset(sx, sy, sz)] = 1;
 }
 
-static void mark_light_dirty(int sx, int sy, int sz) {
+static __attribute__((unused)) void mark_light_dirty(int sx, int sy, int sz) {
     if (sx < 0 || sy < 0 || sz < 0 || sx >= SEC_X || sy >= SEC_Y || sz >= SEC_Z) return;
     g_light_dirty[sec_offset(sx, sy, sz)] = 1;
 }
@@ -1821,7 +1821,7 @@ static GpuVertex *g_expand_buf;
 static uint64_t g_expand_count;
 
 /* The most recent voxel_expand_mesh() output (GPU upload source). */
-static const GpuVertex *voxel_expanded_vertices(uint64_t *count_out) {
+static __attribute__((unused)) const GpuVertex *voxel_expanded_vertices(uint64_t *count_out) {
     if (count_out) *count_out = g_expand_count;
     return g_expand_buf;
 }
@@ -1891,17 +1891,17 @@ static uint64_t voxel_expand_mesh(void) {
 static const char *voxel_gpu_backend_name(void) { return "none"; }
 static uint64_t voxel_gpu_lit_pixels(void) { return 0; }
 static double voxel_gpu_render_ms(void) { return 0.0; }
-static uint64_t voxel_gpu_uploaded_bytes(void) { return 0; }
+static __attribute__((unused)) uint64_t voxel_gpu_uploaded_bytes(void) { return 0; }
 static uint64_t voxel_gpu_render_preview_frame(void) { return 0; }
-static int voxel_gpu_write_preview_ppm(const char *path) { (void)path; return 0; }
+static __attribute__((unused)) int voxel_gpu_write_preview_ppm(const char *path) { (void)path; return 0; }
 static const char *voxel_gpu_path_name(void) { return "none"; }
-static void voxel_gpu_force_expanded(int on) { (void)on; }
-static void voxel_gpu_set_framebuffer_size(int w, int h) { (void)w; (void)h; }
-static int voxel_gpu_window_open(int w, int h, const char *title) { (void)w; (void)h; (void)title; return 0; }
-static int voxel_gpu_window_render_frame(void) { return 0; }
-static int voxel_gpu_window_poll_close(void) { return 1; }
-static void voxel_gpu_window_close(void) { }
-static uint64_t voxel_gpu_window_frames(void) { return 0; }
+static __attribute__((unused)) void voxel_gpu_force_expanded(int on) { (void)on; }
+static __attribute__((unused)) void voxel_gpu_set_framebuffer_size(int w, int h) { (void)w; (void)h; }
+static __attribute__((unused)) int voxel_gpu_window_open(int w, int h, const char *title) { (void)w; (void)h; (void)title; return 0; }
+static __attribute__((unused)) int voxel_gpu_window_render_frame(void) { return 0; }
+static __attribute__((unused)) int voxel_gpu_window_poll_close(void) { return 1; }
+static __attribute__((unused)) void voxel_gpu_window_close(void) { }
+static __attribute__((unused)) uint64_t voxel_gpu_window_frames(void) { return 0; }
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -2047,7 +2047,7 @@ typedef struct {
     uint16_t block;    /* hit block id */
 } VoxelRayHit;
 
-static int voxel_raycast(float ox, float oy, float oz,
+static __attribute__((unused)) int voxel_raycast(float ox, float oy, float oz,
                          float dx, float dy, float dz, float max_dist,
                          VoxelRayHit *out) {
     int x = (int)floorf(ox), y = (int)floorf(oy), z = (int)floorf(oz);
@@ -2092,7 +2092,7 @@ static int voxel_raycast(float ox, float oy, float oz,
  * in [0.25, 1.0]. t is the fraction of day; 0.25 = noon (tint 1.0),
  * 0.75 = midnight (tint 0.25). Baked light is untouched -- hosts
  * multiply when drawing, kernels can read it as a uniform. */
-static float voxel_day_tint(double t) {
+static __attribute__((unused)) float voxel_day_tint(double t) {
     double dayness = 0.5 + 0.5 * cos(6.283185307179586 * (t - 0.25));
     return (float)(0.25 + 0.75 * dayness);
 }
@@ -2111,6 +2111,8 @@ static float voxel_day_tint(double t) {
 #undef UPDATE_AFTER_EDITS
 
 /* ------------------------------------------------------------------ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"  /* header-lib: unused APIs per config */
 /* Streaming worlds (v1.5, STRIDE_STREAMING)                           */
 /*                                                                     */
 /* The fixed section grid becomes a sliding window over an unbounded  */
@@ -3280,7 +3282,14 @@ static void voxel_stream_window_blocks(int *x0, int *z0) {
 }
 #endif
 
+/* Physics is a header library: programs that never call it would
+ * warn about ~30 unused statics. Silence exactly that diagnostic
+ * for the include (other warnings still fire). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "stride_physics.h"
+#pragma GCC diagnostic pop
+#pragma GCC diagnostic pop  /* streaming section */
 
 #ifdef STRIDE_GPU_GL
 #include "stride_gpu_gl.h"

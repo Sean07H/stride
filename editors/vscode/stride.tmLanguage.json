@@ -1,0 +1,65 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Stride",
+  "scopeName": "source.stride",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#declarations" }
+  ],
+  "repository": {
+    "comments": {
+      "match": "//.*$",
+      "name": "comment.line.double-slash.stride"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "\\b(entity|kernel|func|world|blocks|count|capacity)\\b",
+          "name": "keyword.control.stride"
+        },
+        {
+          "match": "\\b(chunks_x|chunks_z|chunk_size|height)\\b",
+          "name": "variable.other.stride"
+        }
+      ]
+    },
+    "types": {
+      "match": "\\b(f16|f32|f64|i32|i64|u32|u64)\\b",
+      "name": "storage.type.stride"
+    },
+    "builtins": {
+      "match": "\\b(sqrt|fabs|abs|sin|cos|exp|log|floor|ceil|fract|min|max|pow|clamp|raycast_dist)\\b(?=\\s*\\()",
+      "name": "support.function.builtin.stride"
+    },
+    "numbers": {
+      "match": "\\b([0-9][0-9_]*)(\\.[0-9]*)?([eE][+-]?[0-9]+)?\\b",
+      "name": "constant.numeric.stride"
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "^\\s*(entity|world)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": { "name": "keyword.control.stride" },
+            "2": { "name": "entity.name.type.stride" }
+          }
+        },
+        {
+          "match": "^\\s*(kernel|func)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": { "name": "keyword.control.stride" },
+            "2": { "name": "entity.name.function.stride" }
+          }
+        },
+        {
+          "match": "^\\s*([A-Za-z_]\\w*)\\s*(\\[|\\(|:)",
+          "captures": { "1": { "name": "variable.other.stride" } }
+        }
+      ]
+    }
+  }
+}
