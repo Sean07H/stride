@@ -36,6 +36,9 @@
 #ifdef STRIDE_ASYNC_STREAMING
 #include <pthread.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #ifndef STRIDE_WORLD_CHUNKS_X
@@ -2638,7 +2641,13 @@ static void async_ensure_pool(void) {
             exit(1);
         }
         if (!g_async_nthreads) {
+#if defined(__APPLE__)  /* darwin headers lack _SC_NPROCESSORS_ONLN */
+            int hw_np = 4; size_t hw_len = sizeof(hw_np);
+            (void)sysctlbyname("hw.ncpu", &hw_np, &hw_len, NULL, 0);
+            long np = hw_np;
+#else
             long np = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
             g_async_nthreads = np > 0 ? (int)np : 2;
             if (g_async_nthreads > 8) g_async_nthreads = 8;
         }

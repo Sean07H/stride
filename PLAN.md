@@ -329,3 +329,14 @@ Linux jobs installed their GCC but died at `./build.sh: Permission denied`
 `gcc-ranlib-16`. Round-3 fixes: workflows invoke `bash ./build.sh`, macOS picks
 `gcc-[0-9]*`, Windows installs `mingw-w64-x86_64-libgomp`; build.sh +x restored
 via `git add --chmod=+x build.sh` on the pushing side. Rerun pending.
+
+
+**Third CI run (2026-12-29): Linux GREEN on GitHub (all GCC jobs).** macOS ran
+nearly the whole suite (goldens/physics/checker/lib/S3/S4/S7/S8/S9 cells pass);
+failures: X11-header demos, darwin `_SC_NPROCESSORS_ONLN`, LLVM case crashed on
+Apple clang without opt/llc siblings. Windows passed goldens/physics/indexing/
+checker, then `lib_host` crashed silently -- root cause: generated destroy used
+plain `free()` on `_aligned_malloc` buffers (real bug, Linux-masked). Round-4
+fixes: `xaligned_free` symmetry in stride.py, darwin sysctlbyname in
+stride_voxel.h, suite `HAVE_X11` probe guards + full-toolchain LLVM gating.
+Windows/macOS boxes stay unticked until rerun goes green.

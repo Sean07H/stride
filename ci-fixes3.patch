@@ -1,0 +1,304 @@
+diff --git a/PLAN.md b/PLAN.md
+index ee186c4..16f9439 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -329,3 +329,14 @@ Linux jobs installed their GCC but died at `./build.sh: Permission denied`
+ `gcc-ranlib-16`. Round-3 fixes: workflows invoke `bash ./build.sh`, macOS picks
+ `gcc-[0-9]*`, Windows installs `mingw-w64-x86_64-libgomp`; build.sh +x restored
+ via `git add --chmod=+x build.sh` on the pushing side. Rerun pending.
++
++
++**Third CI run (2026-12-29): Linux GREEN on GitHub (all GCC jobs).** macOS ran
++nearly the whole suite (goldens/physics/checker/lib/S3/S4/S7/S8/S9 cells pass);
++failures: X11-header demos, darwin `_SC_NPROCESSORS_ONLN`, LLVM case crashed on
++Apple clang without opt/llc siblings. Windows passed goldens/physics/indexing/
++checker, then `lib_host` crashed silently -- root cause: generated destroy used
++plain `free()` on `_aligned_malloc` buffers (real bug, Linux-masked). Round-4
++fixes: `xaligned_free` symmetry in stride.py, darwin sysctlbyname in
++stride_voxel.h, suite `HAVE_X11` probe guards + full-toolchain LLVM gating.
++Windows/macOS boxes stay unticked until rerun goes green.
+diff --git a/runtime/stride_voxel.h b/runtime/stride_voxel.h
+index f95e3a3..553172f 100644
+--- a/runtime/stride_voxel.h
++++ b/runtime/stride_voxel.h
+@@ -36,6 +36,9 @@
+ #ifdef STRIDE_ASYNC_STREAMING
+ #include <pthread.h>
+ #include <unistd.h>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
+ #endif
+ 
+ #ifndef STRIDE_WORLD_CHUNKS_X
+@@ -2638,7 +2641,13 @@ static void async_ensure_pool(void) {
+             exit(1);
+         }
+         if (!g_async_nthreads) {
++#if defined(__APPLE__)  /* darwin headers lack _SC_NPROCESSORS_ONLN */
++            int hw_np = 4; size_t hw_len = sizeof(hw_np);
++            (void)sysctlbyname("hw.ncpu", &hw_np, &hw_len, NULL, 0);
++            long np = hw_np;
++#else
+             long np = sysconf(_SC_NPROCESSORS_ONLN);
++#endif
+             g_async_nthreads = np > 0 ? (int)np : 2;
+             if (g_async_nthreads > 8) g_async_nthreads = 8;
+         }
+diff --git a/stride.py b/stride.py
+index 2ddf142..94f53e6 100755
+--- a/stride.py
++++ b/stride.py
+@@ -1656,15 +1656,15 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
+         cold_fields = [f for f in ent.fields if scores.get(f.name, 0) == 0]
+         out.append("    {")
+         out.append("#if STRIDE_LAYOUT == 1")
+-        out.append(f"        free(g_{ent.name}_arena_base); g_{ent.name}_arena_base = 0;")
++        out.append(f"        xaligned_free(g_{ent.name}_arena_base); g_{ent.name}_arena_base = 0;")
+         out.append("#elif STRIDE_LAYOUT == 2")
+         if hot_fields:
+-            out.append(f"        free(g_{ent.name}_hot); g_{ent.name}_hot = 0;")
++            out.append(f"        xaligned_free(g_{ent.name}_hot); g_{ent.name}_hot = 0;")
+         for f in cold_fields:
+-            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
++            out.append(f"        xaligned_free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+         out.append("#else")
+         for f in ent.fields:
+-            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
++            out.append(f"        xaligned_free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+         out.append("#endif")
+         out.append("    }")
+     out.append("}")
+@@ -1887,6 +1887,13 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
+         "    return aligned_alloc(alignment, rounded);\n"
+         "#endif\n"
+         "}\n"
++        "static __attribute__((unused)) void xaligned_free(void *p) {\n"
++        "#if defined(_WIN32)\n"
++        "    _aligned_free(p);\n"
++        "#else\n"
++        "    free(p);\n"
++        "#endif\n"
++        "}\n"
+     )
+ 
+     # ---- alloc_all (per entity, variant layout) ----
+diff --git a/tests/run_tests.py b/tests/run_tests.py
+index 053f046..a8ad2ec 100644
+--- a/tests/run_tests.py
++++ b/tests/run_tests.py
+@@ -42,6 +42,17 @@ def check(name, cond, extra=""):
+         print(f"  FAIL {name} {extra}")
+ 
+ 
++def _have_x11():
++    try:
++        return sh([GCC, "-fsyntax-only", "-x", "c", "-"],
++                  input="#include <X11/Xlib.h>\n").returncode == 0
++    except Exception:
++        return False
++
++
++HAVE_X11 = _have_x11()  # X11-window demos skip cleanly where unavailable
++
++
+ def build(src, out_name, *extra):
+     out = BUILD / out_name
+     p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src), *extra,
+@@ -549,58 +560,63 @@ if p.returncode == 0:
+ 
+ # ------------------------------------------------------ S5 runtime services
+ print("== S5: stats timers, asset loaders, audio hook, draw helpers ==")
+-p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", f"-I{ROOT / 'runtime'}",
+-        str(ROOT / "examples" / "lib_demo_services.c"), str(lib_a),
+-        "-o", str(BUILD / "lib_demo_services"), "-lm", "-fopenmp", "-lX11"])
+-check("lib_demo_services builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+-if p.returncode == 0:
+-    p = sh([str(BUILD / "lib_demo_services")], timeout=120)
+-    check("lib_demo_services PASS (stats/assets/audio)",
+-          p.returncode == 0 and "lib_demo_services: PASS" in p.stdout,
+-          (p.stdout + p.stderr).strip()[:200])
+-    check("stats line printed", "stats: calls=3" in p.stdout, p.stdout[:200])
+-    wav = Path("/tmp/stride_demo_tone.wav")
+-    ok_wav = False
+-    if wav.exists():
+-        data = wav.read_bytes()
+-        ok_wav = (len(data) == 44 + 6 * 512 * 2 and data[:4] == b"RIFF"
+-                  and any(b != 0 for b in data[44:]))
+-    check("audio WAV rendered non-silent", ok_wav)
+-    if shutil.which("xvfb-run"):
+-        env = {**os.environ, "STRIDE_SERVICES_GL": "1"}
+-        p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_services")],
+-               env=env, timeout=120)
+-        check("camera/draw helpers under Xvfb",
+-              p.returncode == 0 and "gl helpers: ok" in p.stdout
+-              and "lib_demo_services: PASS" in p.stdout,
++if HAVE_X11:
++    p = sh([GCC, "-O2", "-std=c11", f"-I{BUILD}", f"-I{ROOT / 'runtime'}",
++            str(ROOT / "examples" / "lib_demo_services.c"), str(lib_a),
++            "-o", str(BUILD / "lib_demo_services"), "-lm", "-fopenmp", "-lX11"])
++    check("lib_demo_services builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
++    if p.returncode == 0:
++        p = sh([str(BUILD / "lib_demo_services")], timeout=120)
++        check("lib_demo_services PASS (stats/assets/audio)",
++              p.returncode == 0 and "lib_demo_services: PASS" in p.stdout,
+               (p.stdout + p.stderr).strip()[:200])
+-    else:
+-        print("  skip (no xvfb-run): camera/draw helpers")
+-
++        check("stats line printed", "stats: calls=3" in p.stdout, p.stdout[:200])
++        wav = Path("/tmp/stride_demo_tone.wav")
++        ok_wav = False
++        if wav.exists():
++            data = wav.read_bytes()
++            ok_wav = (len(data) == 44 + 6 * 512 * 2 and data[:4] == b"RIFF"
++                      and any(b != 0 for b in data[44:]))
++        check("audio WAV rendered non-silent", ok_wav)
++        if shutil.which("xvfb-run"):
++            env = {**os.environ, "STRIDE_SERVICES_GL": "1"}
++            p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_services")],
++                   env=env, timeout=120)
++            check("camera/draw helpers under Xvfb",
++                  p.returncode == 0 and "gl helpers: ok" in p.stdout
++                  and "lib_demo_services: PASS" in p.stdout,
++                  (p.stdout + p.stderr).strip()[:200])
++        else:
++            print("  skip (no xvfb-run): camera/draw helpers")
++else:
++    print("  skip (no X11 headers): lib_demo_services")
+ # ---------------------------------------------------------- S6 voxel gameplay
+ print("== S6: player controller, raycast editing, hybrid entities, saves ==")
+-p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+-        "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
+-        str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
+-        "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
+-check("voxel_play_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+-if p.returncode == 0:
+-    p = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+-    check("voxel_play_demo PASS (controller/raycast/hybrid/save)",
+-          p.returncode == 0 and "PASS voxel play demo (0 failures)" in p.stdout,
+-          (p.stdout + p.stderr).strip()[-300:])
+-    check("play counters sane", "placed=1 broken=1 bullet_hits=10" in p.stdout,
+-          p.stdout.strip().splitlines()[-2] if p.stdout.strip() else "")
+-    if shutil.which("xvfb-run"):
+-        env = {**os.environ, "STRIDE_PLAY_GL": "1", "STRIDE_PLAY_FRAMES": "3"}
+-        p = sh(["xvfb-run", "-a", str(BUILD / "voxel_play_demo")],
+-               env=env, timeout=300)
+-        check("voxel_play_demo windowed frames under Xvfb",
+-              p.returncode == 0 and "windowed play: frames=3" in p.stdout
+-              and "PASS voxel play demo (0 failures)" in p.stdout,
++if HAVE_X11:
++    p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
++            "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
++            str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
++            "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
++    check("voxel_play_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
++    if p.returncode == 0:
++        p = sh([str(BUILD / "voxel_play_demo")], timeout=300)
++        check("voxel_play_demo PASS (controller/raycast/hybrid/save)",
++              p.returncode == 0 and "PASS voxel play demo (0 failures)" in p.stdout,
+               (p.stdout + p.stderr).strip()[-300:])
+-    else:
+-        print("  skip (no xvfb-run): voxel_play_demo windowed frames")
++        check("play counters sane", "placed=1 broken=1 bullet_hits=10" in p.stdout,
++              p.stdout.strip().splitlines()[-2] if p.stdout.strip() else "")
++        if shutil.which("xvfb-run"):
++            env = {**os.environ, "STRIDE_PLAY_GL": "1", "STRIDE_PLAY_FRAMES": "3"}
++            p = sh(["xvfb-run", "-a", str(BUILD / "voxel_play_demo")],
++                   env=env, timeout=300)
++            check("voxel_play_demo windowed frames under Xvfb",
++                  p.returncode == 0 and "windowed play: frames=3" in p.stdout
++                  and "PASS voxel play demo (0 failures)" in p.stdout,
++                  (p.stdout + p.stderr).strip()[-300:])
++        else:
++            print("  skip (no xvfb-run): voxel_play_demo windowed frames")
++else:
++    print("  skip (no X11 headers): voxel_play_demo")
+ p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}",
+         str(ROOT / "examples" / "savegame_demo.c"),
+         "-o", str(BUILD / "savegame_demo"), "-lm", "-pthread"])
+@@ -615,22 +631,25 @@ if p.returncode == 0:
+ print("== S7: controller hardening, triggers, kernel raycast, broadphase ==")
+ # Play demo now covers step-up/coyote/buffer/triggers (rebuilt above in S6
+ # section sources -- rebuild here against updated headers).
+-p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+-        "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
+-        str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
+-        "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
+-check("voxel_play_demo (S7 headers) builds", p.returncode == 0,
+-      p.stderr[-400:] if p.returncode else "")
+-if p.returncode == 0:
+-    p1 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+-    check("S7 play phases PASS (step-up/coyote/buffer/triggers)",
+-          p1.returncode == 0 and "PASS voxel play demo (0 failures)" in p1.stdout
+-          and "coyote jump fires" in p1.stdout
+-          and "trigger enter event fires" in p1.stdout,
+-          (p1.stdout + p1.stderr).strip()[-300:])
+-    p2 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+-    check("fixed-step replay deterministic (identical stdout)",
+-          p1.stdout == p2.stdout and p2.returncode == 0)
++if HAVE_X11:
++    p = sh([GCC, "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
++            "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
++            str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
++            "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
++    check("voxel_play_demo (S7 headers) builds", p.returncode == 0,
++          p.stderr[-400:] if p.returncode else "")
++    if p.returncode == 0:
++        p1 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
++        check("S7 play phases PASS (step-up/coyote/buffer/triggers)",
++              p1.returncode == 0 and "PASS voxel play demo (0 failures)" in p1.stdout
++              and "coyote jump fires" in p1.stdout
++              and "trigger enter event fires" in p1.stdout,
++              (p1.stdout + p1.stderr).strip()[-300:])
++        p2 = sh([str(BUILD / "voxel_play_demo")], timeout=300)
++        check("fixed-step replay deterministic (identical stdout)",
++              p1.stdout == p2.stdout and p2.returncode == 0)
++else:
++    print("  skip (no X11 headers): voxel_play_demo (S7 headers)")
+ # Kernel raycast builtin: weak grid (harness) == -1 twin; strong grid
+ # override (lib host) == analytic distance.
+ RAY_ENT = """entity Node count = 1000 {
+@@ -861,15 +880,29 @@ def asan_case(name, gen_src, run_args, extra_gcc=None, extra_srcs=None):
+           (p.stdout + p.stderr).strip()[-300:])
+ asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
+ asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
+-asan_case("voxelplay", src_of("particles.stride"), [],
+-          extra_gcc=["-lX11"],
+-          extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
++if HAVE_X11:
++    asan_case("voxelplay", src_of("particles.stride"), [],
++              extra_gcc=["-lX11"],
++              extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
++else:
++    print("  skip (no X11 headers): ASan voxelplay")
+ 
+ # LLVM backend + BOLT layout (only when clang/llvm-bolt are available;
+ # stride.py finds them via $CLANG/$LLVM_BOLT or PATH).
+ _clang = os.environ.get("CLANG") or shutil.which("clang")
+ _bolt = os.environ.get("LLVM_BOLT") or shutil.which("llvm-bolt")
+-if _clang:
++
++
++def _llvm_tools_ok():
++    # stride.py runs opt/llc from clang's own directory; require the full
++    # toolchain there (Apple's /usr/bin/clang has no opt/llc siblings).
++    if not _clang:
++        return False
++    d = Path(_clang).resolve().parent
++    return all((d / t2).exists() for t2 in ("opt", "llc"))
++
++
++if _clang and _llvm_tools_ok():
+     lv = build(src_of("particles.stride"), "lv_particles", "--llvm")
+     check("--llvm particles checksum == gcc",
+           fmt(runj(lv, "--count", "100000", "--iters", "5")["checksum"]) == "50004348.7")
+@@ -877,7 +910,7 @@ if _clang:
+     check("--llvm branchy checksum == gcc",
+           fmt(runj(lvb)["checksum"]) == fmt(runj(build(write_src("branchy.stride", BRANCHY), "gcc_branchy"))["checksum"]))
+ else:
+-    print("  skip --llvm cases (no clang found; set CLANG=/path/to/clang)")
++    print("  skip --llvm cases (need clang with opt+llc siblings; set CLANG=/path/to/clang)")
+ if _bolt:
+     bo = build(src_of("particles.stride"), "bo_particles", "--bolt")
+     check("--bolt particles checksum == gcc",

@@ -1656,15 +1656,15 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
         cold_fields = [f for f in ent.fields if scores.get(f.name, 0) == 0]
         out.append("    {")
         out.append("#if STRIDE_LAYOUT == 1")
-        out.append(f"        free(g_{ent.name}_arena_base); g_{ent.name}_arena_base = 0;")
+        out.append(f"        xaligned_free(g_{ent.name}_arena_base); g_{ent.name}_arena_base = 0;")
         out.append("#elif STRIDE_LAYOUT == 2")
         if hot_fields:
-            out.append(f"        free(g_{ent.name}_hot); g_{ent.name}_hot = 0;")
+            out.append(f"        xaligned_free(g_{ent.name}_hot); g_{ent.name}_hot = 0;")
         for f in cold_fields:
-            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+            out.append(f"        xaligned_free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
         out.append("#else")
         for f in ent.fields:
-            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+            out.append(f"        xaligned_free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
         out.append("#endif")
         out.append("    }")
     out.append("}")
@@ -1885,6 +1885,13 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         "    return _aligned_malloc(rounded, alignment);\n"
         "#else\n"
         "    return aligned_alloc(alignment, rounded);\n"
+        "#endif\n"
+        "}\n"
+        "static __attribute__((unused)) void xaligned_free(void *p) {\n"
+        "#if defined(_WIN32)\n"
+        "    _aligned_free(p);\n"
+        "#else\n"
+        "    free(p);\n"
         "#endif\n"
         "}\n"
     )
