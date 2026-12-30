@@ -69,19 +69,19 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S4. Dynamic entities & data — done at ~66%
 
-- [ ] Capacity vs active count: entity `capacity` distinct from count;
+- [x] Capacity vs active count: entity `capacity` distinct from count;
       allocation uses capacity, kernels iterate count
-- [ ] Spawn/despawn API in generated code (host-callable) + alive-flag
+- [x] Spawn/despawn API in generated code (host-callable) + alive-flag
       pool convention documented
-- [ ] Compaction recipe/example using gather/scatter (prefix-sum
+- [x] Compaction recipe/example using gather/scatter (prefix-sum
       free-list), or generator-emitted compact helper
-- [ ] Runtime count changes between calls (safe range + GPU-resident
+- [x] Runtime count changes between calls (safe range + GPU-resident
       invalidation semantics)
-- [ ] Entity-to-entity references via index fields: patterns documented,
+- [x] Entity-to-entity references via index fields: patterns documented,
       bounds validation reused
-- [ ] Strings/text decision: minimal byte-buffer fields or explicit
+- [x] Strings/text decision: minimal byte-buffer fields or explicit
       deferral with rationale
-- [ ] Serialization for entity data (save/load fields, format versioned)
+- [x] Serialization for entity data (save/load fields, format versioned)
 
 ## S5. Runtime services — done at ~78%
 
@@ -163,6 +163,14 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S4 complete: capacity/active-count split (allocation by
+  capacity, clamped --count/set_count), host spawn + swap-remove +
+  field setters, versioned per-entity save/load (harness --save/--load),
+  lib_demo_dyn (pool compaction + index relink + round-trip); suite 52/52.
+  Compaction shipped as host swap-remove loop; a gather/scatter
+  prefix-sum variant remains possible on the same primitives.
+  **S4 done → overall 66%.** Next: S5 host shell & game loop.
 
 - 2026-12-29 — S3 complete: ternary select + comparisons/bitwise/shifts,
   expanded builtins (min/max/abs/floor/ceil/pow/clamp/fract, arity-checked),

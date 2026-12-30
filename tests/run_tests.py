@@ -474,6 +474,59 @@ for name, (text, needle) in S3_REJECTIONS.items():
     check(f"reject {name}", p.returncode != 0 and needle in p.stderr,
           p.stderr.strip()[:160])
 
+# ------------------------------------------------------ S4 dynamic entities
+print("== S4: capacity, spawn/remove, save/load ==")
+DYN_SRC = """entity Node count = 1000 capacity = 2000 {
+    a: f32
+    b: i32
+}
+kernel k1() {
+    a[i] = a[i] + 1.0
+    b[i] = b[i] + 2
+}
+"""
+dyn_exe = build(write_src("dyn_rt.stride", DYN_SRC), "dyn_rt")
+# Round-trip: save after warmup (iters=0), load + warmup == fresh iters=1.
+p = sh([str(dyn_exe), "--iters", "0", "--save", str(BUILD / "rt")])
+check("harness --save runs", p.returncode == 0, p.stderr[-200:] if p.returncode else "")
+check("per-entity save file written", (BUILD / "rt.Node").exists())
+cs_fresh = fmt(runj(dyn_exe, "--iters", "1")["checksum"])
+cs_rt = fmt(runj(dyn_exe, "--iters", "0", "--load", str(BUILD / "rt"))["checksum"])
+check("save/load round-trip bit-exact", cs_fresh == cs_rt, f"{cs_fresh} vs {cs_rt}")
+vh = runj(dyn_exe, "--iters", "0", "--count", "5000")
+check("--count clamps to capacity", vh["count"] == 2000, str(vh.get("count")))
+# Corrupt inputs rejected.
+(BUILD / "bad.Node").write_bytes(b"BADMAGIC010203")
+p = sh([str(dyn_exe), "--iters", "0", "--load", str(BUILD / "bad")])
+check("bad magic rejected", p.returncode != 0 and "-2" in p.stderr, p.stderr.strip()[:120])
+data = (BUILD / "rt.Node").read_bytes()
+(BUILD / "trunc.Node").write_bytes(data[:100])
+p = sh([str(dyn_exe), "--iters", "0", "--load", str(BUILD / "trunc")])
+check("truncated load rejected", p.returncode != 0, p.stderr.strip()[:120])
+# capacity < count is a parse error.
+bad_src = write_src("badcap.stride", DYN_SRC.replace("count = 1000 capacity = 2000",
+                                                    "count = 2000 capacity = 1000"))
+p = sh(["python3", str(ROOT / "stride.py"), "compile", str(bad_src),
+        "-o", str(BUILD / "badcap")], cwd=ROOT)
+check("capacity < count rejected", p.returncode != 0 and "capacity" in p.stderr,
+      p.stderr.strip()[:160])
+# Library dynamic demo: spawn/remove/compaction/relink/save-load.
+p = sh(["python3", str(ROOT / "stride.py"), "compile",
+        str(ROOT / "examples" / "dyn.stride"), "--lib",
+        "-o", str(BUILD / "dyn_lib")], cwd=ROOT)
+check("dyn lib builds", p.returncode == 0 and (BUILD / "dyn_lib.h").exists(),
+      p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh(["gcc", "-O2", "-std=c11", f"-I{BUILD}",
+            str(ROOT / "examples" / "lib_demo_dyn.c"), str(BUILD / "dyn_lib"),
+            "-o", str(BUILD / "lib_demo_dyn"), "-lm", "-fopenmp"])
+    check("lib_demo_dyn builds", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+    if p.returncode == 0:
+        p = sh([str(BUILD / "lib_demo_dyn")], timeout=120)
+        check("lib_demo_dyn PASS (spawn/remove/relink/save-load)",
+              p.returncode == 0 and "lib_demo_dyn: PASS" in p.stdout,
+              (p.stdout + p.stderr).strip()[:200])
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):

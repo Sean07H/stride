@@ -915,6 +915,35 @@ pure helpers (PLAN.md S3):
   funcs vs inlined twins bit-exact, shift/bitwise packing twin,
   recursion/field-leak/arity rejections.
 
+## v1.14 — Dynamic entities & data (S4)
+
+Entities can declare `capacity` headroom above the active
+`count` (`entity Enemy count = 64 capacity = 256`); storage is
+sized by capacity, all kernels/loops run over the active count,
+and `--count`/`set_count` clamp to capacity.
+
+- Host API (library mode): `stride_<E>_spawn()` returns the new
+  index or `(size_t)-1` at capacity; `stride_<E>_remove(idx)`
+  swap-removes (last element moves into `idx`, returns its old
+  index, -1 if out of range); field `_set` accessors complement
+  `_at`. Compaction = host loop scanning backwards + remove.
+- Serialization: `stride_<E>_save/_load(path)` per entity,
+  versioned binary format (magic `STRDLOAD`, version, count,
+  field count, columns in declaration order); load validates
+  magic/version/field-count/capacity and exact reads. Harness
+  flags `--save PREFIX` / `--load PREFIX` write/read
+  `PREFIX.<Entity>` per entity.
+- Demo: `examples/lib_demo_dyn.c` over `examples/dyn.stride`
+  exercises spawn-to-capacity, swap-remove slot checks, bullet
+  pool compaction, enemy-index relinking after a kill, and a
+  save/scribble/load round-trip.
+- Strings decision (v1): no string type. Text is a host-owned
+  fixed-capacity `u8` byte-buffer field (or plain host memory);
+  serialization stores it like any other field. Index fields
+  (`tgt: i32` in the demo) are the entity-reference mechanism;
+  after a swap-remove the host relinks them (moved element's
+  old index -> freed slot; dead target -> -1).
+
 ## Files
 
 | Path | What it is |

@@ -67,6 +67,7 @@ class Field:
 class Entity:
     name: str
     count: int
+    capacity: int = 0  # 0 = same as count (allocation size; count = active)
     fields: list[Field] = dc_field(default_factory=list)
 
 
@@ -126,7 +127,7 @@ class StrideError(Exception):
 # Parsing
 # --------------------------------------------------------------------------
 
-ENTITY_RE = re.compile(r"^entity\s+(\w+)\s+count\s*=\s*([0-9_]+)\s*\{$")
+ENTITY_RE = re.compile(r"^entity\s+(\w+)\s+count\s*=\s*([0-9_]+)(?:\s+capacity\s*=\s*([0-9_]+))?\s*\{$")
 FIELD_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
 KERNEL_RE = re.compile(r"^kernel\s+(\w+)\s*\((.*?)\)\s*\{$")
 PARAM_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
@@ -205,7 +206,13 @@ def parse(source: str, origin: str) -> Program:
                 current_entity = Entity(
                     name=m.group(1),
                     count=int(m.group(2).replace("_", "")),
+                    capacity=int(m.group(3).replace("_", "")) if m.group(3) else 0,
                 )
+                if current_entity.capacity and current_entity.capacity < current_entity.count:
+                    raise StrideError(
+                        f"line {lineno}: entity {current_entity.name}: capacity "
+                        f"({current_entity.capacity}) must be >= count ({current_entity.count})"
+                    )
                 state = "entity"
                 continue
             m = KERNEL_RE.match(line)
@@ -1470,6 +1477,55 @@ def gen_validate(kernel: Kernel, prog: Program) -> str:
     return "\n".join(out)
 
 
+def gen_save_load(ent: Entity, lib_mode: bool) -> list[str]:
+    """Versioned binary serialization for one entity (magic STRDLOAD,
+    version u32=1, count u64, nfields u32, then per-field columns in
+    declaration order). Layout-agnostic: goes through FLD_G_ macros
+    with a temp buffer. Harness names get _impl suffix (static);
+    library names are public."""
+    name = ent.name
+    sfx = "" if lib_mode else "_impl"
+    lines = []
+    vis = "int" if lib_mode else "static int"
+    lines.append(f"{vis} stride_{name}_save{sfx}(const char *path) {{")
+    lines.append('    FILE *f = fopen(path, "wb"); if (!f) return -1;')
+    lines.append("    const char magic[8] = {'S', 'T', 'R', 'D', 'L', 'O', 'A', 'D'};")
+    lines.append('    if (fwrite(magic, 1, 8, f) != 8) goto fail;')
+    lines.append('    uint32_t ver = 1u; if (fwrite(&ver, 4, 1, f) != 1) goto fail;')
+    lines.append(f'    uint64_t n = (uint64_t)g_{name}_count; if (fwrite(&n, 8, 1, f) != 1) goto fail;')
+    lines.append(f'    uint32_t nf = {len(ent.fields)}u; if (fwrite(&nf, 4, 1, f) != 1) goto fail;')
+    for fld in ent.fields:
+        ct = C_TYPES[fld.type]
+        lines.append(f'    {{ {ct} *tmp = ({ct} *)malloc((g_{name}_count ? g_{name}_count : 1) * sizeof({ct}));')
+        lines.append(f'      if (!tmp) goto fail;')
+        lines.append(f'      for (size_t i = 0; i < g_{name}_count; i++) tmp[i] = FLD_G_{name}_{fld.name}(i);')
+        lines.append(f'      size_t w = fwrite(tmp, sizeof({ct}), g_{name}_count, f); free(tmp);')
+        lines.append(f'      if (w != g_{name}_count) goto fail; }}')
+    lines.append('    if (fclose(f) != 0) return -1;')
+    lines.append('    return 0;')
+    lines.append('fail: fclose(f); return -1;')
+    lines.append("}")
+    lines.append(f"{vis} stride_{name}_load{sfx}(const char *path) {{")
+    lines.append('    FILE *f = fopen(path, "rb"); if (!f) return -1;')
+    lines.append('    char magic[8];')
+    lines.append('    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "STRDLOAD", 8) != 0) { fclose(f); return -2; }')
+    lines.append('    uint32_t ver = 0; if (fread(&ver, 4, 1, f) != 1 || ver != 1u) { fclose(f); return -3; }')
+    lines.append('    uint64_t n = 0; if (fread(&n, 8, 1, f) != 1) { fclose(f); return -4; }')
+    lines.append('    uint32_t nf = 0; if (fread(&nf, 4, 1, f) != 1) { fclose(f); return -5; }')
+    lines.append(f'    if (nf != {len(ent.fields)}u || n > (uint64_t)g_{name}_capacity) {{ fclose(f); return -6; }}')
+    for fld in ent.fields:
+        ct = C_TYPES[fld.type]
+        lines.append(f'    {{ {ct} *tmp = ({ct} *)malloc((n ? (size_t)n : 1) * sizeof({ct}));')
+        lines.append(f'      if (!tmp) {{ fclose(f); return -7; }}')
+        lines.append(f'      if (n && fread(tmp, sizeof({ct}), (size_t)n, f) != (size_t)n) {{ free(tmp); fclose(f); return -8; }}')
+        lines.append(f'      for (uint64_t i = 0; i < n; i++) {{ FLD_G_{name}_{fld.name}(i) = tmp[i]; }} free(tmp); }}')
+    lines.append(f'    g_{name}_count = (size_t)n;')
+    lines.append('    fclose(f);')
+    lines.append('    return 0;')
+    lines.append("}")
+    return lines
+
+
 def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
     """Public embedding API (library mode): emitted instead of the
     harness main(). The host owns the program loop; kernels become
@@ -1522,7 +1578,7 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
     for ent in ents:
         prefix = ent.name + "_"
         out.append(f"size_t stride_{ent.name}_count(void) {{ return g_{ent.name}_count; }}")
-        out.append(f"void stride_{ent.name}_set_count(size_t n) {{ g_{ent.name}_count = n; }}")
+        out.append(f"void stride_{ent.name}_set_count(size_t n) {{ g_{ent.name}_count = n <= g_{ent.name}_capacity ? n : g_{ent.name}_capacity; }}")
         for f in ent.fields:
             ct = C_TYPES[f.type]
             out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void) {{")
@@ -1533,6 +1589,22 @@ def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
             out.append("#endif")
             out.append("}")
             out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i) {{ return FLD_G_{prefix}{f.name}(i); }}")
+            out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v) {{ FLD_G_{prefix}{f.name}(i) = v; }}")
+        out.append(f"size_t stride_{ent.name}_spawn(void) {{")
+        out.append(f"    if (g_{ent.name}_count >= g_{ent.name}_capacity) return (size_t)-1;")
+        out.append(f"    return g_{ent.name}_count++;")
+        out.append("}")
+        out.append(f"long long stride_{ent.name}_remove(size_t idx) {{")
+        out.append(f"    if (idx >= g_{ent.name}_count) return -1;")
+        out.append(f"    size_t last = g_{ent.name}_count - 1;")
+        for f in ent.fields:
+            out.append(f"    FLD_G_{prefix}{f.name}(idx) = FLD_G_{prefix}{f.name}(last);")
+        out.append(f"    g_{ent.name}_count = last;")
+        out.append(f"    return (long long)last;  /* index of element moved into idx */")
+        out.append("}")
+        out.append("")
+    for ent in ents:
+        out.extend(gen_save_load(ent, lib_mode=True))
         out.append("")
     return out
 
@@ -1555,10 +1627,15 @@ def gen_lib_header(prog: Program, stem: str) -> str:
     for ent in prog.entities:
         out.append(f"size_t stride_{ent.name}_count(void);")
         out.append(f"void stride_{ent.name}_set_count(size_t n);")
+        out.append(f"size_t stride_{ent.name}_spawn(void);")
+        out.append(f"long long stride_{ent.name}_remove(size_t idx);")
+        out.append(f"int stride_{ent.name}_save(const char *path);")
+        out.append(f"int stride_{ent.name}_load(const char *path);")
         for f in ent.fields:
             ct = C_TYPES[f.type]
             out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void);")
             out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i);")
+            out.append(f"void stride_{ent.name}_{f.name}_set(size_t i, {ct} v);")
     for k in prog.kernels:
         sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in k.params)
         out.append(f"void kernel_{k.name}({sig});")
@@ -1610,6 +1687,7 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         hot_by_ent[ent.name] = hot_fields
         hot_names = {f.name for f in hot_fields}
         lines.append(f"static size_t g_{ent.name}_count = {ent.count}ULL;")
+        lines.append(f"static size_t g_{ent.name}_capacity = {(ent.capacity or ent.count)}ULL;")
         for f in ent.fields:
             lines.append(f"static {C_TYPES[f.type]} *restrict g_{prefix}{f.name};")
         if hot_fields:
@@ -1651,7 +1729,7 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
     lines.append(("int stride_alloc_all(void) {" if lib_mode else "static int alloc_all(void) {"))
     for ent in ents:
         prefix = ent.name + "_"
-        cn = f"g_{ent.name}_count"
+        cn = f"g_{ent.name}_capacity"
         scores = field_hotness(prog, ent)
         hot_fields = hot_by_ent[ent.name]
         cold_fields = [f for f in ent.fields if scores.get(f.name, 0) == 0]
@@ -1755,18 +1833,32 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
         args = ", ".join(default_scalar(p.name, p.type) for p in k.params)
         return f"kernel_{k.name}({args})"
 
+    if not lib_mode:
+        for ent in ents:
+            lines.extend(gen_save_load(ent, lib_mode=False))
+            lines.append("")
     if lib_mode:
         lines.extend(gen_lib_api(prog, ents))
         return "\n".join(lines) + "\n"
     lines.append("int main(int argc, char **argv) {")
     lines.append("    long iters = 100;")
+    lines.append("    const char *save_path = NULL;")
+    lines.append("    const char *load_path = NULL;")
     lines.append("    for (int a = 1; a < argc; a++) {")
-    count_assigns = " ".join(f"g_{ent.name}_count = v;" for ent in ents)
+    count_assigns = " ".join(f"g_{ent.name}_count = v <= g_{ent.name}_capacity ? v : g_{ent.name}_capacity;" for ent in ents)
     lines.append(f'        if (strcmp(argv[a], "--count") == 0 && a + 1 < argc) {{ size_t v = (size_t)atoll(argv[++a]); {count_assigns} }}')
     lines.append('        else if (strcmp(argv[a], "--iters") == 0 && a + 1 < argc) iters = atol(argv[++a]);')
+    lines.append('        else if (strcmp(argv[a], "--save") == 0 && a + 1 < argc) save_path = argv[++a];')
+    lines.append('        else if (strcmp(argv[a], "--load") == 0 && a + 1 < argc) load_path = argv[++a];')
     lines.append("    }")
     lines.append("    if (!alloc_all()) { fprintf(stderr, \"allocation failed\\n\"); return 1; }")
     lines.append("    init_all();")
+    lines.append("    if (load_path) {")
+    for ent in ents:
+        lines.append(f'        {{ char pbuf_{ent.name}[1024]; snprintf(pbuf_{ent.name}, sizeof(pbuf_{ent.name}), "%s.{ent.name}", load_path);')
+        lines.append(f'          int rc = stride_{ent.name}_load_impl(pbuf_{ent.name});')
+        lines.append('          if (rc != 0) { fprintf(stderr, "load %s failed (%d)\\n", pbuf_' + ent.name + ', rc); return 1; } }')
+    lines.append("    }")
     lines.append("#ifdef STRIDE_THREADS")
     lines.append("    omp_set_num_threads(STRIDE_THREADS);")
     lines.append("#endif")
@@ -1783,6 +1875,12 @@ def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window:
     lines.append("#ifdef STRIDE_GPU_COMPUTE")
     lines.append("    gpu_sync_all();  /* resident textures are the truth; refresh CPU arrays */")
     lines.append("#endif")
+    lines.append("    if (save_path) {")
+    for ent in ents:
+        lines.append(f'        {{ char pbuf_{ent.name}[1024]; snprintf(pbuf_{ent.name}, sizeof(pbuf_{ent.name}), "%s.{ent.name}", save_path);')
+        lines.append(f'          int rc = stride_{ent.name}_save_impl(pbuf_{ent.name});')
+        lines.append('          if (rc != 0) { fprintf(stderr, "save %s failed (%d)\\n", pbuf_' + ent.name + ', rc); return 1; } }')
+    lines.append("    }")
     lines.append("    double checksum = 0.0;")
     for ent in ents:
         prefix = ent.name + "_"

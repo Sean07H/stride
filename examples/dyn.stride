@@ -1,0 +1,32 @@
+// Dynamic entities demo program (v1.14, PLAN.md S4).
+//
+// Two entity types with capacity headroom: enemies start at 64 of
+// 256 slots, bullets at 0 of 1000. The host (lib_demo_dyn.c) drives
+// spawn / swap-remove / compaction / relink / save-load through the
+// generated library API; the kernels just integrate motion.
+
+entity Enemy count = 64 capacity = 256 {
+    x: f32
+    y: f32
+    hp: i32
+}
+
+entity Bullet count = 0 capacity = 1000 {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    life: i32
+    tgt: i32
+}
+
+kernel enemy_drift(Enemy, dt: f32) {
+    x[i] = x[i] + dt
+}
+
+kernel bullet_step(Bullet, dt: f32) {
+    x[i] = x[i] + vx[i] * dt
+    y[i] = y[i] + vy[i] * dt
+    vx[i] = vx[i] * 0.99
+    life[i] = life[i] - 1
+}
