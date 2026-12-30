@@ -1,0 +1,25 @@
+{
+  "name": "stride-vscode",
+  "displayName": "Stride",
+  "description": "Syntax highlighting for Stride .stride programs",
+  "version": "1.14.0",
+  "engines": { "vscode": "^1.60.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "stride",
+        "aliases": ["Stride", "stride"],
+        "extensions": [".stride"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "stride",
+        "scopeName": "source.stride",
+        "path": "./stride.tmLanguage.json"
+      }
+    ]
+  }
+}

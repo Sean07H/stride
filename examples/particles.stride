@@ -1,0 +1,29 @@
+// Entity Particles { ... } -- one row per particle, but stored as
+// separate columns (structure-of-arrays) instead of one big struct.
+// 2,000,000 particles by default; override at runtime with --count.
+
+entity Particles count = 2000000 {
+  x: f32
+  y: f32
+  z: f32
+  vx: f32
+  vy: f32
+  vz: f32
+  ax: f32
+  ay: f32
+  az: f32
+  mass: f32
+  life: i32
+}
+
+// One implicit loop over every particle. The compiler fuses all of
+// these statements into a single pass and may vectorize/parallelize
+// because kernels cannot allocate, chase pointers, or touch x[j].
+kernel step(dt: f32, drag: f32) {
+  vx[i] = (vx[i] + ax[i] * dt) * drag
+  vy[i] = (vy[i] + ay[i] * dt) * drag
+  vz[i] = (vz[i] + az[i] * dt) * drag
+  x[i] = x[i] + vx[i] * dt
+  y[i] = y[i] + vy[i] * dt
+  z[i] = z[i] + vz[i] * dt
+}

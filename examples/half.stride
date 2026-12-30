@@ -1,0 +1,19 @@
+// Half-precision (f16) fields in Stride (v1.11).
+//
+// f16 maps to C11 _Float16: storage is 16-bit, arithmetic is
+// promoted (on targets without FP16 vector ISA, conversions are
+// emulated by the compiler). Useful where fields are
+// bandwidth-bound or storage-bound; measure before adopting --
+// the autotuner will happily keep f32 if f16 loses. The kernel
+// below is a pure streaming scale over 50M elements.
+//
+// Try: stride.py compile examples/half.stride
+
+entity Half count = 50000000 {
+  x: f16
+  y: f16
+}
+
+kernel scale(w: f32) {
+  y[i] = x[i] * w
+}

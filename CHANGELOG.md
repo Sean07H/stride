@@ -1,0 +1,154 @@
+# Changelog
+
+Stride uses semver-ish versions: `MAJOR.MINOR.PATCH` where MINOR
+adds features (additive, generated-code compatible) and PATCH is
+fixes only. `stride.py --version` prints the current version.
+Save-file formats carry their own version (see SPEC.md).
+
+## 1.17.2 — 2026-12-29
+
+More Windows CI fixes of the same class as 1.17.1 (surfaced once
+the smoke build got past `aligned_alloc`):
+
+- Generated code + `runtime/stride_voxel.h` + `runtime/stride_runtime.h`:
+  declare `timespec_get` explicitly in the Win32 timer branches and
+  define `TIME_UTC` when headers hide them. MSYS2's MinGW headers
+  hide both under `-std=c11` (`__STRICT_ANSI__`), and current GCC
+  makes implicit declarations hard errors. Verified with
+  `-Werror=implicit-function-declaration` compiles (Linux GCC 14,
+  MinGW-w64 via Zig) of the generated smoke C, the voxel play
+  demo's header path (Blockhaven), and the runtime services.
+
+macOS/Linux CI: green on 1.17.1 push.
+
+## 1.17.1 — 2026-12-29
+
+CI fixes (surfaced by the first v1.17.0 pushes on GitHub Actions):
+
+- Generated code: declare `aligned_alloc` explicitly in the
+  non-Windows preamble branch. MSYS2's native gcc (no `_WIN32`
+  macro) hides the declaration under `-std=c11`, and current
+  GCC treats implicit declarations as errors, breaking the
+  Windows smoke build. Identical redeclaration is legal where
+  headers already declare it (glibc/musl/macOS/MinGW verified).
+- CI workflows: `chmod +x ./build.sh` before invoking it, so a
+  lost exec bit (e.g. committing from Windows/NTFS) cannot fail
+  Linux/macOS checkout steps; workflows invoke via `bash` too.
+
+## 1.17.0 — 2026-12-29
+
+Types, FFI pointers, shared libraries, and portable OS services:
+
+- Language: `type Name = Target` aliases (chainable; may name
+  enums or, in ffi, pointer types) and `enum Name { ... }`
+  integer constants (`Color.Blue`), usable as types (stored as
+  `i32`). See SPEC S2. `examples/types_enums.stride`.
+- FFI pointers: `ffi f(p: *T) -> R` / `-> void` / `-> *T` with
+  `&field`/`&param`/`0` arguments, checker-verified pointed-to
+  types, and whole-statement void calls. Name-collision checks
+  for bare-emitted ffi names. `examples/ffi_ptr.stride`.
+- `--shared`: build `.so`/`.dll` + header from library-mode
+  codegen (ffi implementations linked in; dlopen/ctypes-ready).
+- `--lib-prefix PREFIX`: rename every exported symbol
+  `PREFIX_*` so multiple Stride libraries link into one program.
+- Runtime services (SPEC S11): sleep, C11 atomics, mutex/condvar/
+  rwlock, thread pool, arena allocator, filesystem helpers,
+  dlopen wrapper, TCP/UDP networking with poll, JSON DOM
+  parser/serializer, optional zlib compression
+  (`STRIDE_HAVE_ZLIB`). `examples/runtime_services_demo.c`.
+
+## 1.16.0 — FFI declarations + Vulkan compute backend
+
+- Language: `ffi name(params) -> t` declares native C prototypes
+  callable from kernels and funcs (arity/name checked, shared
+  namespace with funcs). Executables link implementations via
+  repeatable `--ffi-lib <spec>` (.c/.o/.a/.so path or raw ld spec);
+  `--lib` hosts define them (prototypes in the generated header).
+  CPU-path only (GPU-ineligible); thread-safe implementations
+  required. See SPEC S6, `examples/ffi.stride` + `ffi_helper.c`.
+- Backend: `--vulkan` offloads eligible entity kernels to Vulkan
+  compute: GLSL 450 compute shaders compiled to SPIR-V by
+  glslangValidator at build time and embedded in the generated C,
+  SSBOs in host-visible memory (`runtime/stride_vulkan.h`, Khronos
+  headers vendored under `runtime/vulkan/`). Bit-exact vs CPU and
+  the GLES backend on Mesa lavapipe (particles golden 999657169;
+  gather/scatter/stencil checksums equal; `STRIDE_VK_DEBUG=1`
+  dispatch log). Synchronous correctness-first dispatch; windowed
+  rendering remains GLES. Mutually exclusive with `--gpu-compute`,
+  `--tune`, `--pgo`, `--llvm`, `--bolt`; entity programs only.
+- Codegen robustness: generation-time `StrideError`s (e.g. missing
+  glslangValidator) now print a clean `error: ...` instead of a
+  Python traceback.
+- Suite: FFI cells + probe-gated Vulkan cell (glslangValidator +
+  ICD required; skips cleanly elsewhere).
+
+## 1.15.0 — verified multi-platform builds (PLAN S9 complete)
+
+- GitHub Actions green on all three platforms: Linux GCC 12/13/14
+  (full suite incl. headless GPU/Xvfb), Windows MSYS2/MinGW-w64
+  GCC 16, macOS Homebrew GCC 16 on Apple Silicon. Windows/macOS
+  skip GPU cases (`STRIDE_SKIP_GPU=1`); X11-window demos and
+  sanitizer cells skip via capability probes where unavailable.
+- Portability fixes driven by CI: symmetric `xaligned_free`
+  (MinGW `_aligned_malloc` pairing), portable tmp+rename file
+  replacement (MSVCRT rename won't overwrite), relative demo
+  file paths (MinGW exes don't translate `/tmp`), darwin/MinGW
+  async-pool size fallback, MSYS2 `libgomp` packaging.
+
+## 1.14.0 — game-usable language + physics depth (PLAN S3–S8)
+
+- S3 expressiveness: ternary select, comparisons, bitwise/shift
+  operators; builtins `min/max/abs/floor/ceil/pow/clamp/fract`;
+  pure single-expression user functions (acyclic, params-only).
+- S4 dynamic entities: `capacity` vs active `count`, host
+  spawn/swap-remove API, field setters, versioned per-entity
+  serialization (`STRDLOAD` v1) + harness `--save/--load`.
+- S5 runtime services: mouse-delta input snapshot, camera/draw
+  helpers, audio callback hook + tone source, text/CSV/raw asset
+  loaders, per-kernel `stride_stats_*` timers in library mode.
+- S6 voxel gameplay: `voxel_raycast` DDA, `VoxelPlayer`
+  controller, held-block palette, `voxel_day_tint`, save
+  version range-check + migration hook; interactive
+  `voxel_play_demo.c` incl. lib-mode bullets vs the voxel grid.
+- S7 physics depth: opt-in step-up, coyote time, jump buffering,
+  trigger volumes, kernel `raycast_dist` builtin (weak
+  `stride_grid_solid` hook), spatial-hash broadphase proof.
+  Rotating bodies deferred (AABB core).
+- S8 backend: GPU scatter→gather lowering (validator-proven
+  bijection inverted per generation), index-validation caching
+  (`stride_validation_scans()`), opt-in `--fast-math`,
+  `--debug`/`--werror` build options; `docs/SUPEROPT.md`.
+
+Migration notes (1.13 → 1.14): fully additive for `.stride`
+sources and library hosts. Generated code gains per-field
+validation-generation counters (invisible to hosts);
+`stride_invalidate_validations()` must be called after direct
+`_data()` writes to index fields before indirect kernels run
+(cached validation would otherwise be stale — setters/spawn/
+remove/load already bump). Save format stays v1.
+
+## 1.13.0 — library mode + project hygiene (PLAN S1–S2)
+
+- `--lib` builds: archive + header, host-owned loop
+  (`stride_create_all/destroy`, accessors, GPU sync wrappers);
+  `runtime/stride_runtime.h` (X11 window, software FB, input,
+  fixed-step); `examples/lib_demo*.c` including the GL demo.
+- In-tree test suite (`tests/run_tests.py`), git history,
+  integer-index `(float)i` fix.
+
+Migration notes (1.12 → 1.13): additive. `--lib` cannot combine
+with `--tune`/`--pgo` (explicit error). Voxel programs remain
+executable-only.
+
+## 1.12.x — GPU-resident kernels, voxel optimizations, gather/scatter
+
+- Bit-exact GPU-resident entity kernels; voxel light-update
+  optimizations; indirect gather/scatter with runtime
+  range/injectivity validation and checker-enforced contracts.
+
+## Earlier
+
+1.0–1.11: SoA particles core, voxel engine (adaptive meshing,
+incremental light, streaming, saves), AABB physics, layouts
+(soa/arena/aos), stencil/multi-entity programs, autotuner,
+transform-feedback GPU offload. See README.md history sections.

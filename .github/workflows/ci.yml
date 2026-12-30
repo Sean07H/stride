@@ -1,0 +1,28 @@
+name: stride
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc-12, gcc-13, gcc-14]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps (Mesa EGL/GLES2 + Xvfb for headless GL tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev xvfb ${{ matrix.cc }}
+      - name: Build + test (one command)
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          chmod +x ./build.sh
+          bash ./build.sh
+      - name: Performance regression smoke (tracking; loose gate)
+        # Baselines measured on the dev machine; shared runners are
+        # slower, so this step reports but does not fail the build.
+        continue-on-error: true
+        env:
+          CC: ${{ matrix.cc }}
+        run: python3 tests/perf_smoke.py
+  # Windows/macOS jobs live in windows.yml / macos.yml (GPU cases skipped).

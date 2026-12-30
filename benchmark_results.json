@@ -1,0 +1,29 @@
+{
+  "count": 2000000,
+  "iters": 100,
+  "reps": 3,
+  "slow": {
+    "label": "baseline AoS",
+    "binary": "./particles_aos",
+    "median_ms": 5050.699,
+    "times_ms": [
+      5041.647,
+      5165.814,
+      5050.699
+    ],
+    "checksum": 999657169
+  },
+  "fast": {
+    "label": "Stride      ",
+    "binary": "./particles_fast",
+    "median_ms": 258.224,
+    "times_ms": [
+      258.224,
+      249.676,
+      260.061
+    ],
+    "checksum": 999657169
+  },
+  "speedup": 19.559370933762935,
+  "checksum_rel_diff": 0.0
+}

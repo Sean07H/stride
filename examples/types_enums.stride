@@ -1,0 +1,46 @@
+// Type aliases and enums (v1.17).
+//
+// `type Name = Target` declares an alias for a builtin scalar type
+// (aliases may chain, and may name an enum). Aliases resolve at
+// compile time; generated code uses the underlying type.
+//
+// `enum Name { ... }` declares integer constants, referenced as
+// Name.Member. Members auto-number from the previous member (or 0),
+// and an enum used as a field/parameter type is stored as i32.
+type Meters = f32
+type Speed = Meters
+type Index = i32
+
+enum Color {
+    Red
+    Green = 5
+    Blue
+}
+
+enum Mode {
+    Idle
+    Run
+    Jump
+}
+
+entity Particle count = 1000 {
+    x: Meters
+    state: Color
+    mode: Mode
+    idx: Index
+}
+
+func accel(v: Speed, dt: Meters) -> Meters {
+    v + dt * 2.0
+}
+
+kernel step(dt: Meters) {
+    x[i] = accel(x[i], dt)
+    state[i] = Color.Green
+    idx[i] = Color.Blue + idx[i]
+}
+
+kernel reset() {
+    state[i] = Color.Red
+    mode[i] = Mode.Run
+}

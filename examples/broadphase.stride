@@ -1,0 +1,21 @@
+// Broadphase proof kernel (v1.14, PLAN.md S7).
+//
+// The host builds spatial-hash buckets as a linked list over the
+// entities: `nxt[i]` is the next entity in the same hash cell, or
+// the sentinel index N (count = N+1, sentinel x = 0). The kernel
+// then gathers each entity's chain partner -- a data-dependent
+// read through the index field, always parallel-safe (pure reads).
+// Pair counting/multi-hop walks stay host-side: Stride has no
+// atomics, so parallel bucket insertion is not provable; the
+// host-side build is O(N) and the per-frame query is the gather.
+
+entity Node count = 2001 capacity = 2001 {
+    x: f32
+    y: f32
+    nxt: u32
+    sx: f32
+}
+
+kernel chain_sum() {
+    sx[i] = x[i] + x[nxt[i]]
+}

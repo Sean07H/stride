@@ -1,0 +1,47 @@
+// Streaming voxel world in Stride (v1.5).
+//
+// The world is an unbounded procedural terrain (same height/cave/tree
+// rules as the fixed demo), viewed through a sliding 8x8-section
+// window. `stream to` recenters the window: overlapping sections are
+// retained, entering sections are generated (or restored from the
+// spill store if the player edited them before), evicted buffers are
+// recycled, then the window relights + remeshes. Resident memory
+// stays constant no matter how far the player travels.
+//
+// The stream op automatically enables the streaming runtime; no
+// compiler flag is needed. Try: stride.py compile examples/streaming.stride
+
+world VoxelWorld {
+  chunks_x = 8
+  chunks_z = 8
+  chunk_size = 16
+  height = 64
+
+  blocks {
+    air = 0
+    grass = 1
+    dirt = 2
+    stone = 3
+    wood = 4
+    leaves = 5
+    glass = 6
+    planks = 7
+    sand = 8
+    brick = 9
+    lamp = 10
+  }
+}
+
+build {
+  terrain
+  sunlight
+  mesh all
+  render preview
+
+  // Travel 512 blocks east / 256 south, then come back home.
+  // After the round trip the world (tree canopies at the very border
+  // aside, which only exist in the infinite world) is bit-identical:
+  // watch stream_ms and the checksums in the JSON output.
+  stream to (576, 320)
+  stream to (64, 64)
+}

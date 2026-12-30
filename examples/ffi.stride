@@ -1,0 +1,27 @@
+// FFI declarations: native C functions callable from kernels and
+// funcs exactly like user functions. The compiler emits only the
+// prototype; the definition comes from linked C code (see
+// ffi_helper.c, linked with --ffi-lib) or, in --lib mode, from the
+// host program. FFI calls keep kernels on the CPU path (the GPU
+// backends fall back automatically), so results stay bit-identical.
+//
+// Build:  stride.py compile examples/ffi.stride -o ffi_prog \
+//             --ffi-lib examples/ffi_helper.c
+// (or compile ffi_helper.c separately and pass the .o/.a path.)
+
+entity Particle count = 8 {
+  x: f32
+  y: f32
+}
+
+ffi dbl(v: f32) -> f32
+ffi mix(a: f32, b: f32) -> f32
+
+func helper(v: f32) -> f32 {
+  dbl(v) * 0.5
+}
+
+kernel step(dt: f32) {
+  x[i] = helper(x[i]) + mix(dt, x[i])
+  y[i] = dbl(y[i]) + dt
+}

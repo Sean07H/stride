@@ -1,0 +1,25 @@
+// FFI pointer parameters (v1.17): declare `ffi f(p: *T) -> R` and
+// pass &field / &parameter (the address of that entity's current
+// element / that scalar) or 0 for a null pointer. Native code may
+// read and mutate through the pointer; `-> void` calls are whole
+// statements. See ffi_ptr_helper.c for the implementation.
+ffi incr(p: *i32) -> i32
+ffi scale2(p: *f32) -> void
+
+entity Cell count = 1000 {
+    v: i32
+    x: f32
+    sink: f32
+}
+
+kernel seed() {
+    x[i] = 1.5
+}
+
+kernel bump() {
+    v[i] = incr(&v[i])
+}
+
+kernel dbl() {
+    sink[i] = scale2(&x[i])
+}
