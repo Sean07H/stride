@@ -970,6 +970,33 @@ game loop needs (all header-only, X11 for the window parts):
   and the audio render (headless WAV check) plus, under Xvfb,
   the camera/draw helpers.
 
+## v1.14 — Voxel gameplay (S6)
+
+The voxel world becomes playable from a host shell:
+
+- Raycast pick: `voxel_raycast` (Amanatides-Woo DDA over the
+  block grid, face normal included) in `stride_voxel.h` --
+  break/place target = hit cell / hit cell + normal.
+- Player controller: `VoxelPlayer` in `stride_physics.h`
+  extracted from the physics demo (walk/look/jump over
+  `VoxelBody`, eye + forward accessors for camera/raycast).
+- Inventory-lite: held-block palette (canonical ids, solid
+  placeables), keys 1-9 + mouse wheel selection in the shell.
+- Day cycle: `voxel_day_tint(t)` render-time skylight multiplier
+  in [0.25, 1.0] (noon=1.0, midnight=0.25); baked light untouched.
+- Save versioning: `voxel_save_version_supported` +
+  `voxel_save_migrate` -- loaders accept [1, current] and
+  migrate forward (identity at v1); newer files are rejected
+  with the world untouched.
+- Hybrid proof + demo: `examples/voxel_play_demo.c` runs the
+  player controller, raycast break/place, held-block cycling,
+  day tint, save round-trip, and lib-mode bullets from
+  `dyn.stride` colliding with the voxel grid in one program.
+  Headless by default (scripted inputs, asserted); with
+  `STRIDE_PLAY_GL=1` it opens a top-down X11 window (WASD move,
+  arrows look, Space jump, LMB/RMB break/place, wheel/1-9
+  select, T time, Esc quit).
+
 ## Files
 
 | Path | What it is |

@@ -555,6 +555,37 @@ if p.returncode == 0:
           and "lib_demo_services: PASS" in p.stdout,
           (p.stdout + p.stderr).strip()[:200])
 
+# ---------------------------------------------------------- S6 voxel gameplay
+print("== S6: player controller, raycast editing, hybrid entities, saves ==")
+p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}", f"-I{BUILD}",
+        "-DSTRIDE_STREAMING=1", "-DSTRIDE_QUAD_SMALL", "-DSTRIDE_GREEDY_MESH",
+        str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib"),
+        "-o", str(BUILD / "voxel_play_demo"), "-lm", "-pthread", "-fopenmp", "-lX11"])
+check("voxel_play_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "voxel_play_demo")], timeout=300)
+    check("voxel_play_demo PASS (controller/raycast/hybrid/save)",
+          p.returncode == 0 and "PASS voxel play demo (0 failures)" in p.stdout,
+          (p.stdout + p.stderr).strip()[-300:])
+    check("play counters sane", "placed=1 broken=1 bullet_hits=10" in p.stdout,
+          p.stdout.strip().splitlines()[-2] if p.stdout.strip() else "")
+    env = {**os.environ, "STRIDE_PLAY_GL": "1", "STRIDE_PLAY_FRAMES": "3"}
+    p = sh(["xvfb-run", "-a", str(BUILD / "voxel_play_demo")],
+           env=env, timeout=300)
+    check("voxel_play_demo windowed frames under Xvfb",
+          p.returncode == 0 and "windowed play: frames=3" in p.stdout
+          and "PASS voxel play demo (0 failures)" in p.stdout,
+          (p.stdout + p.stderr).strip()[-300:])
+p = sh(["gcc", "-O2", "-std=c11", f"-I{ROOT / 'runtime'}",
+        str(ROOT / "examples" / "savegame_demo.c"),
+        "-o", str(BUILD / "savegame_demo"), "-lm", "-pthread"])
+check("savegame_demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "savegame_demo")], timeout=600)
+    check("savegame_demo PASS (versioned save regression)",
+          p.returncode == 0 and "PASS savegame demo (0 failures)" in p.stdout,
+          (p.stdout + p.stderr).strip()[-300:])
+
 # ------------------------------------------------------------ GL demo smoke
 print("== graphics embedding demo (headless) ==")
 if shutil.which("xvfb-run"):

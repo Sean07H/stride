@@ -2032,6 +2032,71 @@ static uint64_t voxel_mesh_checksum(void) {
     return sum;
 }
 
+/* ---- voxel raycast: Amanatides-Woo DDA over get_block_world ----
+ * Host-callable grid traversal (S6 pick/break/place; the kernel-side
+ * twin is S7). dir need not be normalized; out->dist is measured in
+ * ray-parameter units (blocks for a normalized dir). A cell is hit
+ * when its block id != BLOCK_AIR. The normal is the unit axis of
+ * the step that entered the hit cell; placing a block goes to
+ * hit_cell + normal. Origin inside a solid reports that cell with
+ * a zero normal and dist 0. Returns 1 on hit within max_dist. */
+typedef struct {
+    float dist;
+    int bx, by, bz;    /* hit cell */
+    int nx, ny, nz;    /* face normal */
+    uint16_t block;    /* hit block id */
+} VoxelRayHit;
+
+static int voxel_raycast(float ox, float oy, float oz,
+                         float dx, float dy, float dz, float max_dist,
+                         VoxelRayHit *out) {
+    int x = (int)floorf(ox), y = (int)floorf(oy), z = (int)floorf(oz);
+    uint16_t start_block = get_block_world(x, y, z);
+    if (start_block != BLOCK_AIR) {
+        out->dist = 0.0f; out->bx = x; out->by = y; out->bz = z;
+        out->nx = out->ny = out->nz = 0; out->block = start_block;
+        return 1;
+    }
+    int stepx = dx > 0 ? 1 : -1, stepy = dy > 0 ? 1 : -1, stepz = dz > 0 ? 1 : -1;
+    float tdx = dx != 0.0f ? fabsf(1.0f / dx) : 1e30f;
+    float tdy = dy != 0.0f ? fabsf(1.0f / dy) : 1e30f;
+    float tdz = dz != 0.0f ? fabsf(1.0f / dz) : 1e30f;
+    float tmx = dx != 0.0f ? (stepx > 0 ? (x + 1.0f - ox) : (ox - x)) * tdx : 1e30f;
+    float tmy = dy != 0.0f ? (stepy > 0 ? (y + 1.0f - oy) : (oy - y)) * tdy : 1e30f;
+    float tmz = dz != 0.0f ? (stepz > 0 ? (z + 1.0f - oz) : (oz - z)) * tdz : 1e30f;
+    float t = 0.0f;
+    int nx = 0, ny = 0, nz = 0;
+    for (int guard = 0; guard < 4096; guard++) {
+        if (tmx <= tmy && tmx <= tmz) {
+            x += stepx; t = tmx; tmx += tdx;
+            nx = -stepx; ny = 0; nz = 0;
+        } else if (tmy <= tmz) {
+            y += stepy; t = tmy; tmy += tdy;
+            nx = 0; ny = -stepy; nz = 0;
+        } else {
+            z += stepz; t = tmz; tmz += tdz;
+            nx = 0; ny = 0; nz = -stepz;
+        }
+        if (t > max_dist) return 0;
+        uint16_t b = get_block_world(x, y, z);
+        if (b != BLOCK_AIR) {
+            out->dist = t; out->bx = x; out->by = y; out->bx = x; out->by = y; out->bz = z;
+            out->nx = nx; out->ny = ny; out->nz = nz; out->block = b;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Time-of-day skylight tint (S6): render-time brightness multiplier
+ * in [0.25, 1.0]. t is the fraction of day; 0.25 = noon (tint 1.0),
+ * 0.75 = midnight (tint 0.25). Baked light is untouched -- hosts
+ * multiply when drawing, kernels can read it as a uniform. */
+static float voxel_day_tint(double t) {
+    double dayness = 0.5 + 0.5 * cos(6.283185307179586 * (t - 0.25));
+    return (float)(0.25 + 0.75 * dayness);
+}
+
 /* Host macros used by the shared terrain/structures/renderer code. */
 #define SET_BLOCK(x, y, z, id) set_block_world((x), (y), (z), (id))
 #define GET_BLOCK(x, y, z) get_block_world((x), (y), (z))
@@ -3028,6 +3093,21 @@ static int voxel_stream_spill_compact(void) {
 
 #define STREAM_SAVE_VERSION 1u
 
+/* Save-game versioning/migration (S6): loaders accept any version
+ * in [1, STREAM_SAVE_VERSION] and migrate forward; newer-than-
+ * engine files are rejected. v1 is the first format, so the
+ * migration below is identity today. When v2 lands, add the
+ * v1->v2 record transform in voxel_save_migrate (pure data
+ * mapping over the validated records, before install) and bump
+ * STREAM_SAVE_VERSION -- old saves stay loadable. */
+static int voxel_save_version_supported(uint32_t v) {
+    return v >= 1u && v <= STREAM_SAVE_VERSION;
+}
+static int voxel_save_migrate(uint32_t from_version) {
+    if (from_version == 1u) return 1;  /* v1 == current layout */
+    return 0;                          /* unknown past version */
+}
+
 typedef struct {
     char magic[8];              /* "STRWLD1" */
     uint32_t version;
@@ -3101,7 +3181,7 @@ static int voxel_stream_load(const char *path) {
     if (!f) return 0;
     SaveHeader hdr;
     int have = fread(&hdr, sizeof hdr, 1, f) == 1;
-    if (!have || memcmp(hdr.magic, "STRWLD1", 7) != 0 || hdr.version != STREAM_SAVE_VERSION ||
+    if (!have || memcmp(hdr.magic, "STRWLD1", 7) != 0 || !voxel_save_version_supported(hdr.version) ||
         hdr.sec_x != (uint32_t)SEC_X || hdr.sec_y != (uint32_t)SEC_Y ||
         hdr.sec_z != (uint32_t)SEC_Z || hdr.spill_count > STREAM_SPILL_CAP) {
         fclose(f);
@@ -3115,6 +3195,7 @@ static int voxel_stream_load(const char *path) {
     for (uint32_t i = 0; ok && i < total; i++) ok = fread(&recs[i], sizeof recs[i], 1, f) == 1;
     fclose(f);
     if (!ok) { free(recs); return 0; }
+    if (!voxel_save_migrate(hdr.version)) { free(recs); return 0; }
     stream_ensure_spill();
     memset(g_spill, 0, (size_t)STREAM_SPILL_CAP * sizeof(SpillEntry));
     g_spill_cursor = 0;

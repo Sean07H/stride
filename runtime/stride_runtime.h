@@ -156,11 +156,11 @@ static void stride_window_poll(StrideWindow *sw, StrideInput *in) {
             in->down[(unsigned)ks & 0x1FF] = 0;
         } else if (ev.type == ButtonPress) {
             in->mx = ev.xbutton.x; in->my = ev.xbutton.y;
-            if (ev.xbutton.button >= 1 && ev.xbutton.button <= 3)
-                in->buttons |= 1u << (ev.xbutton.button - 1);
+            if (ev.xbutton.button >= 1 && ev.xbutton.button <= 5)
+                in->buttons |= 1u << (ev.xbutton.button - 1);  /* bit3/4: wheel up/down */
         } else if (ev.type == ButtonRelease) {
             in->mx = ev.xbutton.x; in->my = ev.xbutton.y;
-            if (ev.xbutton.button >= 1 && ev.xbutton.button <= 3)
+            if (ev.xbutton.button >= 1 && ev.xbutton.button <= 5)
                 in->buttons &= ~(1u << (ev.xbutton.button - 1));
         } else if (ev.type == MotionNotify) {
             in->mx = ev.xmotion.x; in->my = ev.xmotion.y;

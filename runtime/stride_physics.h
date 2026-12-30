@@ -225,6 +225,58 @@ static void voxel_bodies_separate(VoxelBody *a, VoxelBody *b) {
     if (axis == 1 && *pa > *pb) a->on_ground = 1;
 }
 
+/* ---- player controller (S6): reusable walk/jump/look layer over
+ * VoxelBody, extracted from physics_demo. The controller owns one
+ * body; the host feeds per-frame input, calls update (which steps
+ * only this body via voxel_body_step), and reads eye/forward for
+ * camera + raycast. Hosts stepping OTHER bodies use
+ * voxel_bodies_step -- but not in the same frame as update(), or
+ * the player would step twice. */
+typedef struct {
+    VoxelBody *body;
+    float pitch;   /* look pitch radians, clamped [-1.5, 1.5] */
+    float eye;     /* eye height above feet, blocks */
+} VoxelPlayer;
+
+static VoxelPlayer *voxel_player_controller_init(VoxelPlayer *p,
+                                                 float feet_x, float feet_y, float feet_z) {
+    p->body = voxel_player_spawn(feet_x, feet_y, feet_z);
+    p->pitch = 0.0f;
+    p->eye = 1.62f;
+    return p->body ? p : NULL;
+}
+
+static void voxel_player_look(VoxelPlayer *p, float dyaw, float dpitch) {
+    p->body->yaw += dyaw;
+    p->pitch += dpitch;
+    if (p->pitch > 1.5f) p->pitch = 1.5f;
+    if (p->pitch < -1.5f) p->pitch = -1.5f;
+}
+
+static void voxel_player_set_move(VoxelPlayer *p, float fwd, float strafe, int jump) {
+    p->body->input_f = fwd;
+    p->body->input_s = strafe;
+    p->body->input_jump = jump;
+}
+
+static void voxel_player_update(VoxelPlayer *p, float dt) {
+    voxel_body_step(p->body, dt);
+}
+
+static void voxel_player_eye(const VoxelPlayer *p, float *x, float *y, float *z) {
+    *x = p->body->x;
+    *y = p->body->y - p->body->hy + p->eye;
+    *z = p->body->z;
+}
+
+/* Full 3D look direction (yaw + pitch), normalized. */
+static void voxel_player_forward(const VoxelPlayer *p, float *dx, float *dy, float *dz) {
+    float cp = cosf(p->pitch);
+    *dx = sinf(p->body->yaw) * cp;
+    *dy = sinf(p->pitch);
+    *dz = cosf(p->body->yaw) * cp;
+}
+
 static void voxel_bodies_step(float dt) {
     for (int i = 0; i < g_body_count; i++) voxel_body_step(&g_bodies[i], dt);
     for (int i = 0; i < g_body_count; i++)

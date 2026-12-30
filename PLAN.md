@@ -97,15 +97,15 @@ evidence (build + run + checksum/test), never on intent.
 
 ## S6. Voxel gameplay — done at ~82%
 
-- [ ] Interactive editing in windowed demo: raycast pick + break/place
+- [x] Interactive editing in windowed demo: raycast pick + break/place
       with mouse and keys
-- [ ] Player controller as reusable runtime system (move/collide/jump
+- [x] Player controller as reusable runtime system (move/collide/jump
       on the grid, extracted from physics demo)
-- [ ] Entities on the grid: entity-mode sets living in a voxel world
+- [x] Entities on the grid: entity-mode sets living in a voxel world
       (lib-mode entities + voxel runtime in one program) — hybrid proof
-- [ ] Inventory-lite: held-block selection in host shell; palette notes
-- [ ] Day cycle: time-of-day skylight tint control
-- [ ] Save-game versioning + migration note
+- [x] Inventory-lite: held-block selection in host shell; palette notes
+- [x] Day cycle: time-of-day skylight tint control
+- [x] Save-game versioning + migration note
 
 ## S7. Physics depth — done at ~86%
 
@@ -163,6 +163,13 @@ tests, with simulation speed at or above Rust equivalents in-niche.
 - Report section % and new overall % to the user at each section point.
 
 ## Status log
+
+- 2026-12-29 — S6 complete: voxel_raycast DDA + break/place shell,
+  VoxelPlayer controller extracted to stride_physics.h, held-block
+  palette (keys/wheel), voxel_day_tint render-time control, save
+  version range + migration hook (identity at v1, v999 rejected),
+  voxel_play_demo hybrid proof (dyn-lib bullets vs grid); suite 63/63.
+  **S6 done → overall 82%.** Next: S7 physics depth.
 
 - 2026-12-29 — S5 complete: input snapshot (+mouse delta; gamepad
   deferred -- no X11 standard), fixed stepper (S2, in GL demo),
