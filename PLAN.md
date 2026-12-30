@@ -1,0 +1,176 @@
+# Stride — Plan to a Complete Game-Creation Language
+
+**Goal (user direction, 2026-12-29):** take Stride from a fast
+simulation-kernel prototype to a language/tool with which games can
+actually be created or rewritten. Percentages are weighted estimates
+of overall completion *toward that goal*. A box is checked only with
+evidence (build + run + checksum/test), never on intent.
+
+**Baseline (2026-12-29, v1.12): ~25%.**
+
+| Layer | % | Notes |
+|---|---:|---|
+| Simulation kernels (entity mode) | 85 | layouts, stencil, gather/scatter, tiling, f16, autotuner |
+| Performance machinery | 85 | autotune 8 dims, PGO; LLVM/superoptimizer open |
+| Voxel world engine | 70 | terrain, incremental sky+block light, meshing, streaming, saves |
+| GPU compute | 50 | TF offload + resident + GPU gather; scatter CPU-only; llvmpipe-only |
+| Program structure / game loop | 15 | harness owns main() and exits — no embedding story |
+| Kernel expressiveness for game logic | 30 | no branches, no user functions, flat scalars, no spawn/despawn |
+| General rendering | 20 | voxel rendering exists; entity rendering does not |
+| Physics | 35 | AABB-vs-grid demo grade only |
+| Input | 10 | demo window handles only Esc/Q-to-quit |
+| Audio / UI / assets | 0 | nothing |
+| Shipping / portability | 20 | Linux/GCC from repo; no packaging |
+
+**Ladder:** S1 ~27% · S2 ~45% · S3 ~58% · S4 ~66% · S5 ~78% · S6 ~82%
+· S7 ~86% · S8 ~93% · S9 ~97% · S10 ~100%.
+
+---
+
+## S1. Harden & organize — done at ~27%
+
+- [ ] `git init` + initial commit; .gitignore for binaries/build dirs
+- [ ] In-tree test suite: checksum battery (particles, stencil, multi,
+      gather, scatter, voxel, physics) as runnable pass/fail script(s)
+- [ ] Checker-rejection battery (9 cases from v1.12) as compile-fail tests
+- [ ] Runtime-abort tests (duplicate scatter index, out-of-range gather)
+- [ ] Fix `(float)i` rewrite for integer contexts (identity-seed
+      `perm[i] = i` exact only below 2^24 elements today)
+- [x] README accuracy pass (limits paragraph corrected 2026-12-29)
+
+## S2. Library mode & embedding — done at ~45%  ← CURRENT SECTION (core landed 2026-12-29; graphics demo remains)
+
+- [x] `--lib` codegen: no harness main(); non-static kernels;
+      `stride_alloc_all`, `stride_init_all`, `stride_create_all`, `stride_destroy`
+- [x] Per-entity count accessors (`stride_<Ent>_count` / `_set_count`)
+- [x] Field accessors: `_data()` (SoA fast path) + `_at(i)` (all layouts)
+- [x] GPU exposure: `stride_gpu_sync_all` / `stride_gpu_invalidate_all` wrappers
+- [x] Archive build path (`-o prog_lib.a` + generated `prog_lib.h`), link docs
+- [x] Clear errors for `--lib` combined with `--tune` / `--pgo` / voxel programs
+- [x] Console embedding demo: host loop drives kernels frame-by-frame
+- [x] Graphics embedding demo: X11/GL points rendered from field arrays
+- [x] Regression: harness mode unchanged (particles/stencil/multi/voxel checksums)
+- [x] README v1.13 section + Files rows
+
+## S3. Kernel expressiveness — done at ~58%
+
+- [ ] Masked/select execution in expressions (same-i condition only;
+      compiles to masked SIMD / blend); checker proves safety
+- [ ] Conditional statement form (per-element if) lowering to masked
+      select; design decision documented
+- [ ] User functions: language-level helpers, inlined at call sites,
+      recursion banned, purity enforced by checker
+- [ ] Expanded math builtins (min/max/clamp/lerp/fract/floor/ceil/pow)
+      with CPU + GLSL mappings
+- [ ] Integer ops audit (`%` exists; shifts currently `<`-forbidden — decide)
+- [ ] GPU parity: GLSL for new forms + documented fallback rules
+- [ ] Tests: new-form kernels verified vs hand-written C references;
+      twins/stencil/gather/scatter regress clean
+
+## S4. Dynamic entities & data — done at ~66%
+
+- [ ] Capacity vs active count: entity `capacity` distinct from count;
+      allocation uses capacity, kernels iterate count
+- [ ] Spawn/despawn API in generated code (host-callable) + alive-flag
+      pool convention documented
+- [ ] Compaction recipe/example using gather/scatter (prefix-sum
+      free-list), or generator-emitted compact helper
+- [ ] Runtime count changes between calls (safe range + GPU-resident
+      invalidation semantics)
+- [ ] Entity-to-entity references via index fields: patterns documented,
+      bounds validation reused
+- [ ] Strings/text decision: minimal byte-buffer fields or explicit
+      deferral with rationale
+- [ ] Serialization for entity data (save/load fields, format versioned)
+
+## S5. Runtime services — done at ~78%
+
+- [ ] Input system: per-frame input snapshot (keys/mouse/gamepad state)
+      filled by runtime (X11 first), host-readable
+- [ ] Fixed-timestep loop helper (accumulator + max-frame clamp) header
+- [ ] Entity rendering helpers: points/billboards/instanced quads fed
+      from field arrays; host-owned camera struct
+- [ ] Audio hook: minimal viable output (generated tones/samples) or
+      documented host callback — smallest working form
+- [ ] Asset loading basics: text/CSV/raw loaders, example-driven
+- [ ] Frame stats: per-kernel CPU timers exported to host
+
+## S6. Voxel gameplay — done at ~82%
+
+- [ ] Interactive editing in windowed demo: raycast pick + break/place
+      with mouse and keys
+- [ ] Player controller as reusable runtime system (move/collide/jump
+      on the grid, extracted from physics demo)
+- [ ] Entities on the grid: entity-mode sets living in a voxel world
+      (lib-mode entities + voxel runtime in one program) — hybrid proof
+- [ ] Inventory-lite: held-block selection in host shell; palette notes
+- [ ] Day cycle: time-of-day skylight tint control
+- [ ] Save-game versioning + migration note
+
+## S7. Physics depth — done at ~86%
+
+- [ ] Raycast API vs voxel grid (DDA), host + kernel callable
+- [ ] Character controller hardening (step-up, slope handling, coyote
+      time / jump buffering options)
+- [ ] Triggers/volumes: AABB regions with enter/exit events to host
+- [ ] Broadphase for entity-vs-entity (spatial hash via gather/scatter)
+- [ ] Rotating bodies: implement lite version or explicitly defer
+- [ ] Determinism tests: fixed-step replay checksum stable
+
+## S8. Backend & GPU maturity — done at ~93%
+
+- [ ] GPU scatter lowering: invert the validator-proven bijection once,
+      express scatter as gather for the TF/GPU path
+- [ ] Validation caching for index fields unchanged since last check
+- [ ] Real-hardware GPU validation (non-llvmpipe); compute-shader
+      backend where available, TF kept as fallback
+- [ ] LLVM backend: emit IR + vectorization passes exploiting checker
+      proofs (existing roadmap item 4)
+- [ ] Superoptimizer experiments on tiny hot kernels (roadmap item 5)
+- [ ] BOLT-style post-link layout for `--pgo`; PGO retest on
+      branch-heavier workloads (post-S3)
+
+## S9. Packaging & portability — done at ~97%
+
+- [ ] One-command build from clean checkout (scripted); CI matrix
+- [ ] Windows build (MSVC or clang-cl), macOS build
+- [ ] Warnings-clean builds; ASan/UBSan passes inside the test suite
+- [ ] Versioning discipline: semver-ish versions, changelog, migration
+      notes between releases
+
+## S10. Polish & ecosystem — done at ~100%
+
+- [ ] Language spec: grammar, checker rules, gather/scatter validation
+      contract, library API reference
+- [ ] Tutorial arc as docs+examples (particles → stencil → scatter game
+      → voxel game)
+- [ ] Debugger/profiler story (gdb-friendly generated code options)
+- [ ] Editor support (syntax highlighting / LSP-lite)
+- [ ] Example gallery: 3+ complete mini-games (sim toy, voxel builder,
+      action-style)
+- [ ] Performance regression tracking (bench_vs_rust + particles in CI)
+
+**Definition of done (100%):** a user can clone, build, and write and
+ship a sim/voxel game on Linux and Windows using Stride's docs and
+tests, with simulation speed at or above Rust equivalents in-niche.
+
+## Conventions
+
+- Check a box only with evidence (command run + output/checksum).
+- Append a Status log entry per reporting point; keep the log terse.
+- Percentages are estimates toward the game goal; recompute honestly
+  when scope changes instead of forcing the ladder.
+- Report section % and new overall % to the user at each section point.
+
+## Status log
+
+- 2026-12-29 — S2 complete: graphics embedding demo (`examples/lib_demo_gl.c` +
+  `runtime/stride_runtime.h` window/input/stepper; headless Xvfb run clean).
+  **S2 done → overall 45%.** Next: S1 hygiene.
+
+- 2026-12-29 — Baseline set at ~25% (v1.12). README limits corrected.
+- 2026-12-29 — S2 core landed ahead of S1 (user direction): `--lib`
+  codegen + accessors + GPU wrappers + archive/header + console demo
+  (`examples/lib_demo.c`); bit-exact vs harness (SoA/arena/GPU-resident);
+  harness regressions green. S2 ~85% (graphics demo remains) → **~42%**.
+

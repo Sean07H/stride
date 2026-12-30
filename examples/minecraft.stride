@@ -1,0 +1,86 @@
+// A Minecraft-style voxel world in Stride.
+//
+// The world is stored as 8x8 chunks of 16x16 columns, 64 blocks tall.
+// Each chunk is palette-compressed (one byte per voxel) with packed
+// 4-bit skylight. Building houses/towers/bridges marks chunks dirty;
+// the `update` step then recomputes skylight and remeshes ONLY the
+// dirty chunk neighborhoods -- the whole-world rebuild a naive engine
+// does after every edit never happens.
+
+world VoxelWorld {
+  chunks_x = 8
+  chunks_z = 8
+  chunk_size = 16
+  height = 64
+
+  blocks {
+    air = 0
+    grass = 1
+    dirt = 2
+    stone = 3
+    wood = 4
+    leaves = 5
+    glass = 6
+    planks = 7
+    sand = 8
+    brick = 9
+    lamp = 10
+  }
+}
+
+build {
+  terrain
+  sunlight
+  mesh all
+
+  // A small village the player is building, block by block.
+  house at (26, 30) {
+    width = 12
+    depth = 10
+    wall_height = 5
+    material = planks
+    roof = brick
+    windows = glass
+  }
+  house at (54, 34) {
+    width = 12
+    depth = 10
+    wall_height = 5
+    material = planks
+    roof = brick
+    windows = glass
+  }
+  house at (34, 64) {
+    width = 12
+    depth = 10
+    wall_height = 5
+    material = planks
+    roof = brick
+    windows = glass
+  }
+  tower at (88, 48) {
+    height = 16
+    radius = 3
+    material = stone
+    lamp = lamp
+  }
+  bridge from (10, 92) to (112, 92) {
+    width = 3
+    material = planks
+  }
+
+  // Incremental: light + mesh only where the building touched.
+  update
+
+  // Simulate a player building: place/break blocks near a moving
+  // cursor, then update light + mesh after every round. This is the
+  // repeated cost of actually playing a voxel building game.
+  simulate {
+    rounds = 100
+    edits_per_round = 24
+    seed = 42
+  }
+
+  // Software-render a preview frame from a fixed camera.
+  render preview
+}

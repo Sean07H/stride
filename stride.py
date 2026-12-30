@@ -1,0 +1,2040 @@
+#!/usr/bin/env python3
+"""
+Stride compiler v0.1
+
+A specialized language/compiler prototype for data-oriented simulations
+(games/physics; the same columnar model also fits analytical data).
+
+Language restrictions are deliberate -- they are what makes aggressive
+optimization provably safe:
+  * data lives in separate columns (structure-of-arrays), 64-byte aligned
+  * a kernel is one implicit loop over all elements (index i)
+  * kernels cannot allocate, chase pointers, or index another element
+  * all statements in a kernel are fused into that single loop
+
+v0.1 emits C and uses GCC/Clang as the machine-code backend. The roadmap
+to an LLVM backend + superoptimizer is in README.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field as dc_field
+from pathlib import Path
+
+
+C_TYPES = {
+    "f16": "_Float16",
+    "f32": "float",
+    "f64": "double",
+    "i32": "int32_t",
+    "i64": "int64_t",
+    "u32": "uint32_t",
+    "u64": "uint64_t",
+}
+
+FUNCTIONS = {
+    "sqrt": "sqrtf",
+    "fabs": "fabsf",
+    "sin": "sinf",
+    "cos": "cosf",
+    "exp": "expf",
+    "log": "logf",
+}
+
+
+@dataclass
+class Field:
+    name: str
+    type: str
+
+
+@dataclass
+class Entity:
+    name: str
+    count: int
+    fields: list[Field] = dc_field(default_factory=list)
+
+
+@dataclass
+class Kernel:
+    name: str
+    params: list[Field] = dc_field(default_factory=list)  # reused: name+type
+    statements: list[tuple[str, str, str, str | None]] = dc_field(default_factory=list)
+    entity_name: str = ""  # optional entity selector (first bare kernel param)
+
+
+@dataclass
+class VoxelWorld:
+    name: str
+    chunks_x: int = 8
+    chunks_z: int = 8
+    chunk_size: int = 16
+    height: int = 64
+    blocks: dict[str, int] = dc_field(default_factory=dict)
+
+
+@dataclass
+class BuilderOp:
+    kind: str  # house | tower | bridge
+    x: int = 0
+    z: int = 0
+    x2: int = 0
+    z2: int = 0
+    options: dict[str, str] = dc_field(default_factory=dict)
+
+
+@dataclass
+class Program:
+    entity: Entity | None = None
+    entities: list[Entity] = dc_field(default_factory=list)  # all declared (entity == entities[0])
+    kernels: list[Kernel] = dc_field(default_factory=list)
+    world: VoxelWorld | None = None
+    # Sequence of str ops ("terrain", "sunlight", "mesh all", "update",
+    # "render preview") and BuilderOp objects, in source order.
+    voxel_ops: list = dc_field(default_factory=list)
+
+
+class StrideError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+
+ENTITY_RE = re.compile(r"^entity\s+(\w+)\s+count\s*=\s*([0-9_]+)\s*\{$")
+FIELD_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
+KERNEL_RE = re.compile(r"^kernel\s+(\w+)\s*\((.*?)\)\s*\{$")
+PARAM_RE = re.compile(r"^(\w+)\s*:\s*(\w+)$")
+STMT_RE = re.compile(r"^(\w+)(?:\[\s*(\w+)\s*\[\s*i\s*\]\s*\]|\[\s*i\s*\])\s*(\+=|-=|\*=|/=|=)\s*(.+)$")
+WORLD_RE = re.compile(r"^world\s+(\w+)\s*\{$")
+BUILD_RE = re.compile(r"^build\s*\{$")
+WORLD_SET_RE = re.compile(r"^(\w+)\s*=\s*(-?\d+)$")
+BLOCK_DEF_RE = re.compile(r"^(\w+)\s*=\s*(-?\d+)$")
+HOUSE_RE = re.compile(r"^house at \((-?\d+),\s*(-?\d+)\) \{\s*$")
+TOWER_RE = re.compile(r"^tower at \((-?\d+),\s*(-?\d+)\) \{\s*$")
+BRIDGE_RE = re.compile(r"^bridge from \((-?\d+),\s*(-?\d+)\) to \((-?\d+),\s*(-?\d+)\) \{\s*$")
+STREAM_RE = re.compile(r"^stream to \((-?\d+),\s*(-?\d+)\)\s*$")
+SAVE_RE = re.compile(r"^save game\s*$")
+LOAD_RE = re.compile(r"^load game\s*$")
+OPTION_RE = re.compile(r"^(\w+)\s*=\s*([A-Za-z0-9_.-]+)$")
+CANONICAL_BLOCK_IDS = {
+    "air": 0, "grass": 1, "dirt": 2, "stone": 3, "wood": 4,
+    "leaves": 5, "glass": 6, "planks": 7, "sand": 8, "brick": 9, "lamp": 10,
+}
+IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+FORBIDDEN_EXPR_CHARS = set("&~^<>?[]{};\"'`\\")
+
+
+def parse_params(text: str, lineno: int) -> tuple[list[Field], str]:
+    """Parse kernel params; a leading bare identifier (no colon) is
+    the entity selector for multi-entity programs."""
+    text = text.strip()
+    if not text:
+        return [], ""
+    params: list[Field] = []
+    entity_name = ""
+    for part in text.split(","):
+        part = part.strip()
+        m = PARAM_RE.match(part)
+        if not m:
+            if re.fullmatch(r"[A-Za-z_]\w*", part):
+                if entity_name:
+                    raise StrideError(f"line {lineno}: duplicate entity selector in kernel params")
+                if params:
+                    raise StrideError(f"line {lineno}: entity selector must be the first kernel parameter")
+                entity_name = part
+                continue
+            raise StrideError(f"line {lineno}: bad parameter {part!r} (want 'name: type' or an entity name)")
+        name, typ = m.group(1), m.group(2)
+        if typ not in C_TYPES:
+            raise StrideError(f"line {lineno}: unknown type {typ!r}")
+        params.append(Field(name, typ))
+    return params, entity_name
+
+
+def parse(source: str, origin: str) -> Program:
+    entities: list[Entity] = []
+    current_entity: Entity | None = None
+    kernels: list[Kernel] = []
+    world: VoxelWorld | None = None
+    voxel_ops: list = []
+    state = "top"
+    current_kernel: Kernel | None = None
+    current_builder: BuilderOp | None = None
+
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+
+        if state == "top":
+            m = ENTITY_RE.match(line)
+            if m:
+                if any(e.name == m.group(1) for e in entities) or (
+                    current_entity is not None and current_entity.name == m.group(1)
+                ):
+                    raise StrideError(f"line {lineno}: duplicate entity {m.group(1)!r}")
+                current_entity = Entity(
+                    name=m.group(1),
+                    count=int(m.group(2).replace("_", "")),
+                )
+                state = "entity"
+                continue
+            m = KERNEL_RE.match(line)
+            if m:
+                kparams, kentity = parse_params(m.group(2), lineno)
+                current_kernel = Kernel(name=m.group(1), params=kparams, entity_name=kentity)
+                kernels.append(current_kernel)
+                state = "kernel"
+                continue
+            m = WORLD_RE.match(line)
+            if m:
+                if world is not None:
+                    raise StrideError(f"line {lineno}: second world declared (v0.2 supports one)")
+                world = VoxelWorld(name=m.group(1))
+                state = "world"
+                continue
+            if BUILD_RE.match(line):
+                state = "build"
+                continue
+            raise StrideError(f"line {lineno}: unexpected top-level line {line!r}")
+
+        elif state == "entity":
+            if current_entity is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            if line == "}":
+                if not current_entity.fields:
+                    raise StrideError(f"line {lineno}: entity has no fields")
+                entities.append(current_entity)
+                current_entity = None
+                state = "top"
+                continue
+            m = FIELD_RE.match(line)
+            if not m:
+                raise StrideError(f"line {lineno}: bad field line {line!r} (want 'name: type')")
+            name, typ = m.group(1), m.group(2)
+            if typ not in C_TYPES:
+                raise StrideError(f"line {lineno}: unknown type {typ!r}")
+            if any(f.name == name for f in current_entity.fields):
+                raise StrideError(f"line {lineno}: duplicate field {name!r}")
+            current_entity.fields.append(Field(name, typ))
+
+        elif state == "world":
+            if world is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            if line == "}":
+                state = "top"
+                continue
+            if line == "blocks {":
+                state = "world_blocks"
+                continue
+            m = WORLD_SET_RE.match(line)
+            if not m:
+                raise StrideError(f"line {lineno}: bad world setting {line!r} (want 'chunks_x = 8' or 'blocks {{')")
+            key, value = m.group(1), int(m.group(2))
+            if key not in ("chunks_x", "chunks_z", "chunk_size", "height"):
+                raise StrideError(f"line {lineno}: unknown world setting {key!r}")
+            setattr(world, key, value)
+
+        elif state == "world_blocks":
+            if world is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            if line == "}":
+                state = "world"
+                continue
+            m = BLOCK_DEF_RE.match(line)
+            if not m:
+                raise StrideError(f"line {lineno}: bad block definition {line!r} (want 'stone = 3')")
+            bname, bid = m.group(1), int(m.group(2))
+            if bname in world.blocks:
+                raise StrideError(f"line {lineno}: duplicate block {bname!r}")
+            if bid < 0 or bid > 65535:
+                raise StrideError(f"line {lineno}: block id {bid} out of range")
+            world.blocks[bname] = bid
+
+        elif state == "build":
+            if line == "}":
+                state = "top"
+                continue
+            if line in ("terrain", "sunlight", "mesh all", "update", "render preview"):
+                voxel_ops.append(line)
+                continue
+            if line == "simulate {":
+                current_builder = BuilderOp(kind="simulate")
+                voxel_ops.append(current_builder)
+                state = "builder"
+                continue
+            m = STREAM_RE.match(line)
+            if m:
+                voxel_ops.append(BuilderOp(kind="stream", x=int(m.group(1)), z=int(m.group(2))))
+                continue
+            if SAVE_RE.match(line):
+                voxel_ops.append(BuilderOp(kind="save"))
+                continue
+            if LOAD_RE.match(line):
+                voxel_ops.append(BuilderOp(kind="load"))
+                continue
+            m = HOUSE_RE.match(line)
+            if m:
+                current_builder = BuilderOp(kind="house", x=int(m.group(1)), z=int(m.group(2)))
+                voxel_ops.append(current_builder)
+                state = "builder"
+                continue
+            m = TOWER_RE.match(line)
+            if m:
+                current_builder = BuilderOp(kind="tower", x=int(m.group(1)), z=int(m.group(2)))
+                voxel_ops.append(current_builder)
+                state = "builder"
+                continue
+            m = BRIDGE_RE.match(line)
+            if m:
+                current_builder = BuilderOp(
+                    kind="bridge",
+                    x=int(m.group(1)), z=int(m.group(2)),
+                    x2=int(m.group(3)), z2=int(m.group(4)),
+                )
+                voxel_ops.append(current_builder)
+                state = "builder"
+                continue
+            raise StrideError(
+                f"line {lineno}: bad build statement {line!r} "
+                "(want terrain | sunlight | mesh all | update | render preview | house/tower/bridge ...)"
+            )
+
+        elif state == "builder":
+            if line == "}":
+                current_builder = None
+                state = "build"
+                continue
+            if current_builder is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            m = OPTION_RE.match(line)
+            if not m:
+                raise StrideError(f"line {lineno}: bad builder option {line!r} (want 'width = 12')")
+            current_builder.options[m.group(1)] = m.group(2)
+
+        elif state == "kernel":
+            if line == "}":
+                if not current_kernel.statements:
+                    raise StrideError(f"line {lineno}: kernel {current_kernel.name!r} is empty")
+                current_kernel = None
+                state = "top"
+                continue
+            if current_kernel is None:
+                raise StrideError(f"line {lineno}: internal parser error")
+            m = STMT_RE.match(line)
+            if not m:
+                raise StrideError(
+                    f"line {lineno}: bad kernel statement {line!r} "
+                    "(want e.g. \"x[i] = x[i] + vx[i] * dt\")"
+                )
+            target, sidx, op, expr = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+            # "[i]", stencil "[i<+->k]" and indirect "[p[i]]" are legal.
+            expr_without_index = re.sub(r"\[\s*\w+\s*\[\s*i\s*\]\s*\]", "", expr)
+            expr_without_index = re.sub(r"\[\s*i\s*(?:[+-]\s*\d+)?\s*\]", "", expr_without_index)
+            bad = FORBIDDEN_EXPR_CHARS & set(expr_without_index)
+            if bad:
+                raise StrideError(
+                    f"line {lineno}: forbidden character(s) {sorted(bad)} in expression; "
+                    "kernels may not take addresses, index other elements, or allocate"
+                )
+            current_kernel.statements.append((target, op, expr, sidx))
+
+    if state != "top":
+        raise StrideError("unexpected end of file: unclosed block (missing '}')")
+
+    if world is not None:
+        if entities or current_entity is not None or kernels:
+            raise StrideError("a Stride program is either an entity/kernel program or a voxel world program, not both")
+        if not world.blocks:
+            raise StrideError("world declares no blocks")
+        for key in ("chunks_x", "chunks_z", "chunk_size", "height"):
+            v = getattr(world, key)
+            if v < 1 or v > 256:
+                raise StrideError(f"world {key} = {v} out of range (1..256)")
+        if world.chunk_size != 16:
+            raise StrideError(
+                "world chunk_size must be 16: Stride voxel worlds use fixed "
+                "16x16 chunk columns (Minecraft section geometry), which the "
+                "bit-row mesher and slab specializations rely on"
+            )
+        for bname, bid in world.blocks.items():
+            expected = CANONICAL_BLOCK_IDS.get(bname)
+            if expected is not None and bid != expected:
+                raise StrideError(
+                    f"block {bname!r} must have id {expected} (v0.2 canonical ids); got {bid}"
+                )
+        allowed_options = {
+            "house": {"width", "depth", "wall_height", "material", "roof", "windows"},
+            "tower": {"height", "radius", "material", "lamp"},
+            "bridge": {"width", "material"},
+            "simulate": {"rounds", "edits_per_round", "seed"},
+            "stream": set(),  # stream to (x, z): no options
+            "save": set(),    # save game: no options
+            "load": set(),    # load game: no options
+        }
+        material_keys = {"material", "roof", "windows", "lamp"}
+        for op in voxel_ops:
+            if isinstance(op, BuilderOp):
+                unknown = set(op.options) - allowed_options[op.kind]
+                if unknown:
+                    raise StrideError(f"{op.kind} builder: unknown option(s) {sorted(unknown)}")
+                for key, value in op.options.items():
+                    if key in material_keys:
+                        if value not in world.blocks and not value.isdigit():
+                            raise StrideError(f"{op.kind} builder: unknown block {value!r} for {key}")
+                    else:
+                        try:
+                            int(value)
+                        except ValueError:
+                            raise StrideError(f"{op.kind} builder: option {key} must be an integer, got {value!r}")
+        return Program(world=world, voxel_ops=voxel_ops)
+
+    if not entities:
+        raise StrideError("no entity declared")
+    if not kernels:
+        raise StrideError("no kernel declared")
+
+    # Semantic checks that the optimizer will rely on.
+    entities_by_name: dict[str, Entity] = {}
+    for e in entities:
+        if e.name in entities_by_name:
+            raise StrideError(f"duplicate entity {e.name!r}")
+        entities_by_name[e.name] = e
+    for kernel in kernels:
+        if kernel.entity_name:
+            if kernel.entity_name not in entities_by_name:
+                raise StrideError(f"kernel {kernel.name}: unknown entity {kernel.entity_name!r}")
+            kernel_ent = entities_by_name[kernel.entity_name]
+        else:
+            kernel_ent = entities[0]
+        field_names = {f.name for f in kernel_ent.fields}
+        param_names = [p.name for p in kernel.params]
+        if len(set(param_names)) != len(param_names):
+            raise StrideError(f"kernel {kernel.name}: duplicate parameter name")
+        overlap = field_names & set(param_names)
+        if overlap:
+            raise StrideError(f"kernel {kernel.name}: parameter(s) shadow field(s): {sorted(overlap)}")
+        for target, _op, expr, _x in kernel.statements:
+            if target not in field_names:
+                raise StrideError(f"kernel {kernel.name}: assignment to unknown field {target!r}")
+        # Stencil rule: an offset read [i<+->k], k != 0, is only legal
+        # on a field this kernel does not write. Otherwise parallel
+        # execution would be a Gauss-Seidel-style order dependence,
+        # unprovable (and wrong under the parallel loop).
+        targets = {t for t, _op, _e, _x in kernel.statements}
+        for _target, _op, expr, _x in kernel.statements:
+            for m in re.finditer(r"(\w+)\s*\[\s*i\s*([+-])\s*(\d+)\s*\]", expr):
+                if int(m.group(3)) != 0 and m.group(1) in targets:
+                    raise StrideError(
+                        f"kernel {kernel.name}: stencil read {m.group(0)!r} of field "
+                        f"{m.group(1)!r} which this kernel writes; use a separate "
+                        "output field (Jacobi form) so the parallel loop stays provable"
+                    )
+        for target, _op, expr, _x in kernel.statements:
+            for ident in IDENT_RE.findall(expr):
+                following = expr[expr.index(ident) + len(ident):].lstrip()
+                is_call = following.startswith("(")
+                if is_call:
+                    if ident not in FUNCTIONS:
+                        raise StrideError(f"kernel {kernel.name}: unknown function {ident!r}")
+                elif ident not in field_names and ident not in param_names and ident != "i":
+                    raise StrideError(f"kernel {kernel.name}: unknown identifier {ident!r}")
+        # Indirect indexing (v1.12): gather reads src[idx[i]] -- always
+        # parallel-safe. Scatter writes dst[idx[i]] -- safe only for
+        # injective idx (validated at runtime; see gen_validate) and
+        # only with '=' to a target the kernel never reads. Gathering
+        # through a field this kernel writes is order-dependent, like
+        # the stencil rule above.
+        field_type_by_name = {f.name: f.type for f in kernel_ent.fields}
+        all_exprs = [e for _t, _o, e, _x in kernel.statements]
+        used_idents: set[str] = set()
+        for e in all_exprs:
+            used_idents.update(IDENT_RE.findall(e))
+        indirect_reads: list[tuple[str, str]] = []
+        for e in all_exprs:
+            indirect_reads += re.findall(r"(\w+)\s*\[\s*(\w+)\s*\[\s*i\s*\]\s*\]", e)
+        has_stencil = any(re.search(r"\[\s*i\s*[+-]\s*\d+\s*\]", e) for e in all_exprs)
+        if (indirect_reads or any(x for _t, _o, _e, x in kernel.statements)) and has_stencil:
+            raise StrideError(f"kernel {kernel.name}: indirect indexing cannot be mixed with stencil offsets in one kernel")
+        for _src, p in indirect_reads:
+            if p not in field_type_by_name:
+                raise StrideError(f"kernel {kernel.name}: unknown index field {p!r}")
+            if field_type_by_name[p] not in ("i32", "u32"):
+                raise StrideError(f"kernel {kernel.name}: index field {p!r} must be i32 or u32 (is {field_type_by_name[p]})")
+            if _src in targets:
+                raise StrideError(f"kernel {kernel.name}: gathers {_src!r}[{p}[i]] from a field this kernel writes (order-dependent; use a separate output field, Jacobi form)")
+            if p in targets:
+                raise StrideError(f"kernel {kernel.name}: index field {p!r} is written by this kernel (order-dependent)")
+        scatter_targets: set[str] = set()
+        for t, op, _e, x in kernel.statements:
+            if not x:
+                continue
+            if x not in field_type_by_name:
+                raise StrideError(f"kernel {kernel.name}: unknown index field {x!r}")
+            if field_type_by_name[x] not in ("i32", "u32"):
+                raise StrideError(f"kernel {kernel.name}: index field {x!r} must be i32 or u32 (is {field_type_by_name[x]})")
+            if x == t:
+                raise StrideError(f"kernel {kernel.name}: cannot scatter {t!r} through itself")
+            if x in targets:
+                raise StrideError(f"kernel {kernel.name}: scatter index field {x!r} is written by this kernel (indices must be stable across the call for validation to mean anything)")
+            if op != "=":
+                raise StrideError(f"kernel {kernel.name}: scatter through {x!r} requires '=' (compound ops read the target)")
+            if t in scatter_targets:
+                raise StrideError(f"kernel {kernel.name}: multiple scatter statements to {t!r} (use separate kernels)")
+            scatter_targets.add(t)
+            if t in used_idents:
+                raise StrideError(f"kernel {kernel.name}: scatter target {t!r} is read by this kernel (would race)")
+
+    return Program(entity=entities[0], entities=entities, kernels=kernels)
+
+
+# --------------------------------------------------------------------------
+# Expression rewriting:  vx + dt   ->   vx[i] + dt
+# --------------------------------------------------------------------------
+
+NUM_OR_IDENT_RE = re.compile(
+    r"(?P<num>\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)"
+    r"|(?P<id>[A-Za-z_]\w*)(?:\s*\[\s*(?:(?P<idx>[A-Za-z_]\w*)\s*\[\s*i\s*\]|i\s*(?:(?P<sign>[+-])\s*(?P<off>\d+))?)\s*\])?"
+)
+
+
+def rewrite_expr(expr: str, fields: set[str], params: set[str], prefix: str = "", int_context: bool = False) -> str:
+    def repl(m: re.Match) -> str:
+        if m.group("num") is not None:
+            tok = m.group("num")
+            if ("." in tok or "e" in tok or "E" in tok) and not tok.endswith("f"):
+                return tok + "f"
+            return tok
+        ident = m.group("id")
+        rest = expr[m.end():].lstrip()
+        if rest.startswith("("):
+            return FUNCTIONS[ident]  # validated during parsing
+        if ident in fields:
+            if m.group("idx"):
+                return f"FLD_{prefix}{ident}(FLD_{prefix}{m.group('idx')}(i))"
+            if m.group("off"):
+                off = int(m.group("off"))
+                if off != 0:
+                    return f"FLD_{prefix}{ident}(i{m.group('sign')}{off})"
+            return f"FLD_{prefix}{ident}(i)"
+        if ident == "i":
+            # Bare loop index: (float)i in float contexts (avoids the
+            # float-to-unsigned-long conversion trap), exact int64 in
+            # integer contexts so e.g. perm[i] = i stays a bijection
+            # at any count (float would duplicate indices > 2^24).
+            return "(int64_t)i" if int_context else "(float)i"
+        return ident  # scalar parameter
+
+    return NUM_OR_IDENT_RE.sub(repl, expr)
+
+
+def default_scalar(name: str, typ: str) -> str:
+    """Benchmark harness defaults for kernel scalar parameters."""
+    if typ in ("f32", "f16"):
+        if name in ("dt", "step", "h"):
+            return "0.016f"
+        if name in ("drag", "damping"):
+            return "0.999f"
+        return "1.0f"
+    if typ == "f64":
+        if name in ("dt", "step", "h"):
+            return "0.016"
+        if name in ("drag", "damping"):
+            return "0.999"
+        return "1.0"
+    return "1"
+
+
+# --------------------------------------------------------------------------
+# C code generation
+# --------------------------------------------------------------------------
+
+def kernel_entity(prog: Program, kernel: Kernel) -> Entity:
+    if kernel.entity_name:
+        for e in prog.entities:
+            if e.name == kernel.entity_name:
+                return e
+        raise StrideError(f"kernel {kernel.name}: unknown entity {kernel.entity_name!r}")
+    return prog.entities[0]
+
+
+def field_hotness(prog: Program, ent: Entity) -> dict[str, int]:
+    """Per-field reference score across kernels bound to `ent`
+    (writes count double). Drives layout decisions."""
+    scores = {f.name: 0 for f in ent.fields}
+    for k in prog.kernels:
+        if kernel_entity(prog, k) is not ent:
+            continue
+        for target, _op, expr, sidx in k.statements:
+            scores[target] = scores.get(target, 0) + 2
+            if sidx and sidx in scores:
+                scores[sidx] += 1
+            for w in IDENT_RE.findall(expr):
+                if w in scores:
+                    scores[w] += 1
+    return scores
+
+
+def kernel_has_scatter(kernel: Kernel) -> bool:
+    return any(x for _t, _o, _e, x in kernel.statements)
+
+
+def kernel_needs_validate(kernel: Kernel) -> bool:
+    """Scatter kernels need injectivity checks; gather kernels need
+    index bounds checks. Both are cheap O(n) runtime passes emitted
+    as gen_validate_<kernel>() (see gen_validate)."""
+    if kernel_has_scatter(kernel):
+        return True
+    return any(
+        m
+        for _t, _o, e, _x in kernel.statements
+        for m in re.findall(r"\w+\s*\[\s*\w+\s*\[\s*i\s*\]\s*\]", e)
+    )
+
+
+def gen_kernel(kernel: Kernel, prog: Program, lib_mode: bool = False) -> str:
+    ent = kernel_entity(prog, kernel)
+    prefix = ent.name + "_"
+    count_var = f"g_{ent.name}_count"
+    field_set = {f.name for f in ent.fields}
+    param_set = {p.name for p in kernel.params}
+    field_types = {f.name: f.type for f in ent.fields}
+
+    referenced: set[str] = set()
+    for target, _op, expr, sidx in kernel.statements:
+        referenced.add(target)
+        if sidx:
+            referenced.add(sidx)
+        referenced.update(w for w in IDENT_RE.findall(expr) if w in field_set)
+
+    signature = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in kernel.params)
+    hot_names = {n for n, s in field_hotness(prog, ent).items() if s > 0}
+    _kprefix = "" if lib_mode else "static "
+    out = [f"{_kprefix}void kernel_{kernel.name}({signature}) {{"]
+    for f in ent.fields:
+        if f.name in referenced:
+            if f.name in hot_names:
+                out.append("#if STRIDE_LAYOUT != 2")
+                out.append(f"    {C_TYPES[f.type]} *restrict {f.name} = g_{prefix}{f.name};")
+                out.append("#endif")
+            else:
+                out.append(f"    {C_TYPES[f.type]} *restrict {f.name} = g_{prefix}{f.name};")
+    if gpu_eligible(prog, kernel):
+        kargs = ", ".join(p.name for p in kernel.params)
+        out.append("#ifdef STRIDE_GPU_COMPUTE")
+        out.append(f"    if (stride_gpu_compute_available() && gpu_exec_{kernel.name}({kargs})) return;")
+        out.append("#endif")
+    _greads, _gwrites = kernel_gpu_sync_fields(prog, kernel)
+    if _greads:
+        out.append("#ifdef STRIDE_GPU_COMPUTE")
+        out.append(f"    gpu_before_cpu_{kernel.name}();")
+        out.append("#endif")
+    if kernel_needs_validate(kernel):
+        # After the sync above, so index fields are fresh even when
+        # resident on the GPU. Scatter kernels never take the GPU
+        # path (gpu_eligible: False), so this always runs for them;
+        # GPU-executed gathers skip it (GLSL texelFetch OOB reads 0).
+        out.append(f"    gen_validate_{kernel.name}();")
+    # Stencil halo: offset reads [i<+->k] shrink the loop domain; the
+    # K border elements on each side are left untouched by the kernel.
+    # The bound is computed before the pragma (it must directly
+    # precede the for) and kept canonical (i < hi) for omp simd.
+    halo = kernel_halo(kernel)
+    if halo:
+        out.append(f"    size_t stride_hi = {count_var} > {2 * halo} ? {count_var} - {halo} : {halo};")
+    stmts: list[str] = []
+    for target, op, expr, sidx in kernel.statements:
+        rewritten = rewrite_expr(expr, field_set, param_set, prefix,
+                                 field_types[target] in ("i32", "i64", "u32", "u64"))
+        dst = f"FLD_{prefix}{sidx}(i)" if sidx else "i"
+        if op == "=":
+            stmt = f"FLD_{prefix}{target}({dst}) = {rewritten};"
+        else:
+            stmt = f"FLD_{prefix}{target}({dst}) {op} {rewritten};"
+        stmts.append(stmt)
+    lo_expr = str(halo)
+    hi_expr = "stride_hi" if halo else count_var
+    # Tiled form (STRIDE_TILE > 0): OpenMP-parallel over cache tiles,
+    # simd within a tile. Untiled form keeps the single combined pragma.
+    out.append("#if STRIDE_TILE > 0")
+    out.append("#if defined(STRIDE_PARALLEL)")
+    out.append("#pragma omp parallel for schedule(static)")
+    out.append("#endif")
+    out.append(f"    for (size_t sbase = {lo_expr}; sbase < {hi_expr}; sbase += STRIDE_TILE) {{")
+    out.append(f"        size_t stend = sbase + STRIDE_TILE < {hi_expr} ? sbase + STRIDE_TILE : {hi_expr};")
+    out.append("#if defined(STRIDE_SIMD)")
+    out.append("#pragma omp simd")
+    out.append("#endif")
+    out.append("        for (size_t i = sbase; i < stend; i++) {")
+    for stmt in stmts:
+        out.append(f"            {stmt}")
+    out.append("        }")
+    out.append("    }")
+    out.append("#else")
+    out.append("#if defined(STRIDE_PARALLEL) && defined(STRIDE_SIMD)")
+    out.append("#pragma omp parallel for simd schedule(static)")
+    out.append("#elif defined(STRIDE_PARALLEL)")
+    out.append("#pragma omp parallel for schedule(static)")
+    out.append("#elif defined(STRIDE_SIMD)")
+    out.append("#pragma omp simd")
+    out.append("#endif")
+    # NOTE: unrolling is requested via compiler flags (Variant.compiler_flags),
+    # not a pragma -- GCC forbids stacking a GCC unroll pragma with an OpenMP simd pragma.
+    if halo:
+        out.append(f"    for (size_t i = {halo}; i < stride_hi; i++) {{")
+    else:
+        out.append(f"    for (size_t i = 0; i < {count_var}; i++) {{")
+    for stmt in stmts:
+        out.append(f"        {stmt}")
+    out.append("    }")
+    out.append("#endif")
+    if _gwrites:
+        out.append("#ifdef STRIDE_GPU_COMPUTE")
+        out.append(f"    gpu_after_cpu_{kernel.name}();")
+        out.append("#endif")
+    out.append("}")
+    _ = field_types  # (kept for future type-directed codegen)
+    return "\n".join(out)
+
+
+
+# --------------------------------------------------------------------------
+# GPU offload codegen (transform-feedback map kernels, ES 3.0)
+# --------------------------------------------------------------------------
+
+GPU_TYPES = {"f32", "i32", "u32"}
+GLSL_SAMPLER = {"f32": "sampler2D", "i32": "isampler2D", "u32": "usampler2D"}
+GLSL_IFMT = {"f32": "GL_R32F", "i32": "GL_R32I", "u32": "GL_R32UI"}
+GLSL_FMT = {"f32": "GL_RED", "i32": "GL_RED_INTEGER", "u32": "GL_RED_INTEGER"}
+GLSL_GTYPE = {"f32": "GL_FLOAT", "i32": "GL_INT", "u32": "GL_UNSIGNED_INT"}
+GLSL_CTYPE = {"f32": "float", "i32": "int", "u32": "uint"}
+GLSL_FN = {"sqrt": "sqrt", "fabs": "abs", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log"}
+GLSL_ZERO = {"f32": "0.0", "i32": "0", "u32": "0u"}
+GLSL_UNIFORM_FN = {"f32": "glUniform1f", "i32": "glUniform1i", "u32": "glUniform1ui"}
+
+
+def kernel_halo(kernel: Kernel) -> int:
+    halo = 0
+    for _t, _o, expr, _x in kernel.statements:
+        for m in re.finditer(r"\[\s*i\s*[+-]\s*(\d+)\s*\]", expr):
+            halo = max(halo, int(m.group(1)))
+    return halo
+
+
+def kernel_field_access(kernel: Kernel, ent: Entity) -> tuple[list[Field], list[Field]]:
+    """(read fields in declaration order, written fields in first-use order)."""
+    names = {f.name for f in ent.fields}
+    read: set[str] = set()
+    written: list[str] = []
+    for target, op, expr, _x in kernel.statements:
+        if target not in written:
+            written.append(target)
+        if op != "=":
+            read.add(target)
+        if _x:
+            read.add(_x)
+        read.update(w for w in IDENT_RE.findall(expr) if w in names)
+    reads = [f for f in ent.fields if f.name in read]
+    by_name = {f.name: f for f in ent.fields}
+    writes = [by_name[n] for n in written]
+    return reads, writes
+
+
+def gpu_eligible(prog: Program, kernel: Kernel) -> bool:
+    if kernel_has_scatter(kernel):
+        return False  # transform feedback writes positionally; it cannot scatter
+    ent = kernel_entity(prog, kernel)
+    reads, writes = kernel_field_access(kernel, ent)
+    if any(f.type not in GPU_TYPES for f in reads + writes):
+        return False
+    if any(p.type not in GPU_TYPES for p in kernel.params):
+        return False
+    return True
+
+
+_NUM_F_RE = re.compile(r"^(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?([fF])?$")
+
+
+def glsl_num(tok: str, float_only: bool) -> str:
+    m = _NUM_F_RE.match(tok)
+    if not m:
+        return tok
+    core = m.group(1) + (m.group(2) or "")
+    if float_only and "." not in core and "e" not in core and "E" not in core:
+        core += ".0"
+    return core
+
+
+def rewrite_expr_glsl(expr: str, fields: set[str], params: set[str], float_only: bool) -> str:
+    def repl(m: re.Match) -> str:
+        if m.group("num") is not None:
+            return glsl_num(m.group("num"), float_only)
+        ident = m.group("id")
+        rest = expr[m.end():].lstrip()
+        if rest.startswith("("):
+            return GLSL_FN[ident]
+        if ident in fields:
+            if m.group("idx"):
+                return f"rd_{ident}(int(rd_{m.group('idx')}(i)))"  # u32 index -> int param
+            if m.group("off") and int(m.group("off")) != 0:
+                return f"rd_{ident}(i{m.group('sign')}{int(m.group('off'))})"
+            return f"rd_{ident}(i)"
+        if ident == "i":
+            return "float(i)" if float_only else "i"
+        return ident
+
+    return NUM_OR_IDENT_RE.sub(repl, expr)
+
+
+def gen_glsl_kernel(kernel: Kernel, prog: Program) -> str:
+    ent = kernel_entity(prog, kernel)
+    reads, writes = kernel_field_access(kernel, ent)
+    read_names = {f.name for f in reads}
+    write_names = {f.name for f in writes}
+    # Every written field also gets a texture: the border branch of
+    # the shader must pass through the field's current values (the
+    # PBO store overwrites the whole texture, borders included --
+    # writing zeroes there would corrupt CPU semantics where borders
+    # are untouched by the kernel).
+    tex_fields = [f for f in ent.fields if f.name in read_names or f.name in write_names]
+    field_set = {f.name for f in ent.fields}
+    param_set = {p.name for p in kernel.params}
+    float_only = all(f.type == "f32" for f in reads + writes) and all(
+        p.type == "f32" for p in kernel.params
+    )
+    gl: list[str] = ["#version 300 es", "precision highp float;"]
+    for f in tex_fields:
+        # highp on samplers is essential: sampler2D defaults to lowp
+        # precision, which on some stacks (Mesa llvmpipe) makes
+        # texelFetch return fp16-rounded values; integer samplers
+        # require some precision qualifier to compile at all.
+        prec = "highp "
+        gl.append(f"uniform {prec}{GLSL_SAMPLER[f.type]} u_{f.name};")
+    for p in kernel.params:
+        gl.append(f"uniform {GLSL_CTYPE[p.type]} {p.name};")
+    gl.append("uniform int u_W;")
+    gl.append("uniform int u_lo;")
+    gl.append("uniform int u_hi;")
+    for f in writes:
+        gl.append(f"out {GLSL_CTYPE[f.type]} o_{f.name};")
+    for f in tex_fields:
+        gl.append(
+            f"{GLSL_CTYPE[f.type]} rd_{f.name}(int j) "
+            f"{{ return texelFetch(u_{f.name}, ivec2(j % u_W, j / u_W), 0).r; }}"
+        )
+    gl.append("void main() {")
+    gl.append("    int i = gl_VertexID;")
+    gl.append("    if (i < u_lo || i >= u_hi) {")
+    for f in writes:
+        gl.append(f"        o_{f.name} = rd_{f.name}(i);")
+    gl.append("        return;")
+    gl.append("    }")
+    for target, op, expr, _x in kernel.statements:
+        e = rewrite_expr_glsl(expr, field_set, param_set, float_only)
+        if op == "=":
+            gl.append(f"    o_{target} = {e};")
+        else:
+            gl.append(f"    o_{target} = rd_{target}(i) {op[0]} ({e});")
+    gl.append("}")
+    return "\n".join(gl) + "\n"
+
+
+GPU_KIND = {"f32": 0, "i32": 1, "u32": 2}  # stride_gpu_tex_fetch kinds
+
+
+def gen_gpu_state(prog: Program) -> str:
+    """Program-scope GPU-resident field state: per-field textures plus
+    validity flags, with ensure/download helpers and gpu_sync_all()."""
+    out: list[str] = []
+    out.append("#ifdef STRIDE_GPU_COMPUTE")
+    out.append("/* GPU-resident field state (v1.12): textures hold the current")
+    out.append(" * values; CPU arrays may lag (gpu_cdirty) until a sync point. */")
+    out.append("static void *gpu_scratch = NULL;")
+    out.append("static size_t gpu_scratch_cap = 0;")
+    out.append("static int gpu_scratch_reserve(size_t bytes) {")
+    out.append("    if (bytes <= gpu_scratch_cap) return 1;")
+    out.append("    void *p = realloc(gpu_scratch, bytes);")
+    out.append("    if (!p) return 0;")
+    out.append("    gpu_scratch = p;")
+    out.append("    gpu_scratch_cap = bytes;")
+    out.append("    return 1;")
+    out.append("}")
+    sync_calls: list[str] = []
+    for ent in prog.entities:
+        prefix = ent.name + "_"
+        for f in ent.fields:
+            if f.type not in GPU_TYPES:
+                continue
+            ct = C_TYPES[f.type]
+            tex = f"gpu_tex_{ent.name}_{f.name}"
+            tv = f"gpu_tvalid_{ent.name}_{f.name}"
+            cd = f"gpu_cdirty_{ent.name}_{f.name}"
+            out.append(f"static StrideGpuTex {tex};")
+            out.append(f"static int {tv} = 0;  /* texture holds current values */")
+            out.append(f"static int {cd} = 0;  /* CPU array is stale vs texture */")
+            out.append(f"static int gpu_ensure_tex_{ent.name}_{f.name}(void) {{")
+            out.append(f"    size_t count = g_{ent.name}_count;")
+            out.append(f"    if ({tv} && {tex}.count == count) return 1;")
+            out.append("    if (count == 0) return 1;")
+            out.append("#if STRIDE_LAYOUT == 2")
+            out.append(f"    if (!gpu_scratch_reserve(count * sizeof({ct}))) return 0;")
+            out.append(f"    for (size_t i = 0; i < count; i++) (({ct} *)gpu_scratch)[i] = FLD_G_{prefix}{f.name}(i);")
+            out.append(f"    if (!stride_gpu_tex_upload(&{tex}, count, {GLSL_IFMT[f.type]}, {GLSL_FMT[f.type]}, {GLSL_GTYPE[f.type]}, gpu_scratch)) return 0;")
+            out.append("#else")
+            out.append(f"    if (!stride_gpu_tex_upload(&{tex}, count, {GLSL_IFMT[f.type]}, {GLSL_FMT[f.type]}, {GLSL_GTYPE[f.type]}, g_{prefix}{f.name})) return 0;")
+            out.append("#endif")
+            out.append(f"    {tv} = 1;")
+            out.append("    return 1;")
+            out.append("}")
+            out.append(f"static void gpu_download_{ent.name}_{f.name}(void) {{")
+            out.append(f"    if (!{cd}) return;")
+            out.append(f"    size_t count = g_{ent.name}_count;")
+            out.append("    if (count == 0) { " + cd + " = 0; return; }")
+            out.append("    int W = stride_gpu_tex_w(count);")
+            out.append("    size_t WH = (size_t)W * ((count + (size_t)W - 1) / (size_t)W);")
+            out.append(f"    if (!gpu_scratch_reserve(WH * sizeof({ct})) || !stride_gpu_tex_fetch(&{tex}, {GPU_KIND[f.type]}, gpu_scratch)) {{")
+            out.append(f"        fprintf(stderr, \"[stride-gpu] download failed for {ent.name}.{f.name}\\n\");")
+            out.append("        exit(1);")
+            out.append("    }")
+            out.append("#if STRIDE_LAYOUT == 2")
+            out.append(f"    for (size_t i = 0; i < count; i++) FLD_G_{prefix}{f.name}(i) = (({ct} *)gpu_scratch)[i];")
+            out.append("#else")
+            out.append(f"    memcpy(g_{prefix}{f.name}, gpu_scratch, count * sizeof({ct}));")
+            out.append("#endif")
+            out.append(f"    {cd} = 0;")
+            out.append("}")
+            sync_calls.append(f"    gpu_download_{ent.name}_{f.name}();")
+    out.append("static void gpu_sync_all(void) {")
+    out.extend(sync_calls)
+    out.append("}")
+    out.append("#endif")
+    return "\n".join(out)
+
+
+def kernel_gpu_sync_fields(prog: Program, kernel: Kernel) -> tuple[list[Field], list[Field]]:
+    """(GPU-typed read fields, GPU-typed written fields) of a kernel --
+    the fields CPU execution must sync around GPU-resident state."""
+    ent = kernel_entity(prog, kernel)
+    reads, writes = kernel_field_access(kernel, ent)
+    return ([f for f in reads if f.type in GPU_TYPES],
+            [f for f in writes if f.type in GPU_TYPES])
+
+
+def gen_gpu_cpu_sync(kernel: Kernel, prog: Program) -> str:
+    """before_cpu: download GPU-dirty read fields; after_cpu: invalidate
+    textures of fields the CPU loop is about to write."""
+    ent = kernel_entity(prog, kernel)
+    greads, gwrites = kernel_gpu_sync_fields(prog, kernel)
+    if not greads and not gwrites:
+        return ""
+    out: list[str] = ["#ifdef STRIDE_GPU_COMPUTE"]
+    if greads:
+        out.append(f"static void gpu_before_cpu_{kernel.name}(void) {{")
+        for f in greads:
+            out.append(f"    gpu_download_{ent.name}_{f.name}();")
+        out.append("}")
+    if gwrites:
+        out.append(f"static void gpu_after_cpu_{kernel.name}(void) {{")
+        for f in gwrites:
+            out.append(f"    gpu_tvalid_{ent.name}_{f.name} = 0;")
+            out.append(f"    gpu_cdirty_{ent.name}_{f.name} = 0;")
+        out.append("}")
+    out.append("#endif")
+    return "\n".join(out)
+
+
+def gen_gpu_exec(kernel: Kernel, prog: Program) -> str:
+    """GPU-resident wrapper: ensure read textures are uploaded, dispatch,
+    then copy TF output buffers straight into the field textures (PBO
+    store) -- CPU arrays stay stale (flagged) until a sync point.
+    Returns 1 when the GPU ran the kernel (or it was a no-op), 0 to
+    fall back to the CPU loop (only possible before dispatch)."""
+    ent = kernel_entity(prog, kernel)
+    reads, writes = kernel_field_access(kernel, ent)
+    read_names = {f.name for f in reads}
+    halo = kernel_halo(kernel)
+    signature = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in kernel.params)
+    vary = ", ".join(f'"o_{f.name}"' for f in writes)
+    out: list[str] = []
+    out.append("#ifdef STRIDE_GPU_COMPUTE")
+    out.append(f"static const char STRIDE_GPU_SRC_{kernel.name}[] = {json.dumps(gen_glsl_kernel(kernel, prog))};")
+    out.append(f"static int gpu_exec_{kernel.name}({signature}) {{")
+    out.append("    static GLuint prog = 0;")
+    for f in writes:
+        out.append(f"    static GLuint obuf_{f.name} = 0;")
+    out.append("    static size_t ocap = 0;  /* output buffer capacity, elements */")
+    out.append(f"    size_t count = g_{ent.name}_count;")
+    out.append("    if (count == 0) return 1;")
+    out.append("    if (count > 0x7fffffffu) return 0;")
+    out.append("    if (prog == (GLuint)-1) return 0;  /* compile failed before: stay on CPU */")
+    out.append("    if (!prog) {")
+    out.append(f"        static const char *vary[] = {{{vary}}};")
+    out.append(f"        prog = stride_gpu_compile_tf(STRIDE_GPU_SRC_{kernel.name}, vary, {len(writes)});")
+    out.append("        if (!prog) { prog = (GLuint)-1; return 0; }")
+    out.append("    }")
+    tex_fields = [f for f in ent.fields if f.name in read_names or f.name in {w.name for w in writes}]
+    for f in tex_fields:
+        out.append(f"    if (!gpu_ensure_tex_{ent.name}_{f.name}()) return 0;")
+    out.append("    int W = stride_gpu_tex_w(count);")
+    out.append("    size_t WH = (size_t)W * ((count + (size_t)W - 1) / (size_t)W);")
+    out.append("    if (WH > ocap) {")
+    for f in writes:
+        ct = C_TYPES[f.type]
+        out.append(f"        if (obuf_{f.name}) glDeleteBuffers(1, &obuf_{f.name});")
+        out.append(f"        obuf_{f.name} = stride_gpu_make_buffer(WH * sizeof({ct}));")
+        out.append(f"        if (!obuf_{f.name}) return 0;")
+    out.append("        ocap = WH;")
+    out.append("    }")
+    out.append("    glUseProgram(prog);")
+    for unit, f in enumerate(tex_fields):
+        out.append(f"    glActiveTexture(GL_TEXTURE0 + {unit});")
+        out.append(f"    glBindTexture(GL_TEXTURE_2D, gpu_tex_{ent.name}_{f.name}.tex);")
+        out.append(f"    glUniform1i(stride_gpu_uniform(prog, \"u_{f.name}\"), {unit});")
+    for idx, f in enumerate(writes):
+        out.append(f"    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, {idx}, obuf_{f.name});")
+    for p in kernel.params:
+        out.append(f"    {GLSL_UNIFORM_FN[p.type]}(stride_gpu_uniform(prog, \"{p.name}\"), {p.name});")
+    out.append("    glUniform1i(stride_gpu_uniform(prog, \"u_W\"), W);")
+    out.append(f"    glUniform1i(stride_gpu_uniform(prog, \"u_lo\"), {halo});")
+    if halo:
+        out.append(f"    size_t hi = count > {2 * halo} ? count - {halo} : {halo};")
+    else:
+        out.append("    size_t hi = count;")
+    out.append("    glUniform1i(stride_gpu_uniform(prog, \"u_hi\"), (int)hi);")
+    out.append("    if (!stride_gpu_exec_tf(WH)) return 0;")
+    for f in writes:
+        out.append(f"    if (!stride_gpu_tex_store(&gpu_tex_{ent.name}_{f.name}, obuf_{f.name}, {GLSL_FMT[f.type]}, {GLSL_GTYPE[f.type]})) {{ fprintf(stderr, \"[stride-gpu] texture store failed in kernel_{kernel.name}\\n\"); exit(1); }}")
+        out.append(f"    gpu_tvalid_{ent.name}_{f.name} = 1;")
+        out.append(f"    gpu_cdirty_{ent.name}_{f.name} = 1;")
+    out.append("    return 1;")
+    out.append("}")
+    out.append("#endif")
+    return "\n".join(out)
+
+
+def voxel_option_int(op: BuilderOp, key: str, default: int) -> int:
+    return int(op.options.get(key, str(default)))
+
+
+def voxel_option_block(world: VoxelWorld, op: BuilderOp, key: str, default_name: str) -> int:
+    raw = op.options.get(key, default_name)
+    if raw.isdigit():
+        return int(raw)
+    if raw in world.blocks:
+        return world.blocks[raw]
+    if raw in CANONICAL_BLOCK_IDS:
+        return CANONICAL_BLOCK_IDS[raw]
+    raise StrideError(f"{op.kind} builder: unknown block {raw!r} for option {key}")
+
+
+def gen_voxel_builder_call(op: BuilderOp, world: VoxelWorld) -> str:
+    if op.kind == "house":
+        return (
+            f"build_house_at({op.x}, {op.z}, "
+            f"{voxel_option_int(op, 'width', 12)}, {voxel_option_int(op, 'depth', 10)}, "
+            f"{voxel_option_int(op, 'wall_height', 5)}, "
+            f"{voxel_option_block(world, op, 'material', 'planks')}, "
+            f"{voxel_option_block(world, op, 'roof', 'brick')}, "
+            f"{voxel_option_block(world, op, 'windows', 'glass')});"
+        )
+    if op.kind == "tower":
+        return (
+            f"build_tower_at({op.x}, {op.z}, "
+            f"{voxel_option_int(op, 'height', 16)}, {voxel_option_int(op, 'radius', 3)}, "
+            f"{voxel_option_block(world, op, 'material', 'stone')}, "
+            f"{voxel_option_block(world, op, 'lamp', 'lamp')});"
+        )
+    if op.kind == "bridge":
+        return (
+            f"build_bridge({op.x}, {op.z}, {op.x2}, {op.z2}, "
+            f"{voxel_option_int(op, 'width', 3)}, "
+            f"{voxel_option_block(world, op, 'material', 'planks')});"
+        )
+    raise StrideError(f"unknown builder kind {op.kind!r}")
+
+
+def gen_voxel_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window: bool = False, async_streaming: bool = False) -> str:
+    w = prog.world
+    assert w is not None
+    lines: list[str] = []
+    lines.append("/* Generated by Stride v0.2 (Minecraft-style voxel world) -- do not edit. */")
+    lines.append(f"#define STRIDE_WORLD_CHUNKS_X {w.chunks_x}")
+    lines.append(f"#define STRIDE_WORLD_CHUNKS_Z {w.chunks_z}")
+    lines.append(f"#define STRIDE_CHUNK_SIZE {w.chunk_size}")
+    lines.append(f"#define STRIDE_WORLD_HEIGHT {w.height}")
+    max_block_id = max(w.blocks.values(), default=0)
+    if max_block_id <= 255:
+        lines.append("/* block ids fit in one byte -> single-word packed quads "
+                     "(stride_voxel.h selects the encoding from this) */")
+        lines.append("#define STRIDE_QUAD_SMALL 1")
+    lines.append("/* adaptive meshing: greedy rectangles for bulk meshing, "
+                 "bit-row unit faces for latency-bound remeshes */")
+    lines.append("#define STRIDE_GREEDY_MESH 1")
+    has_stream_op = any(isinstance(op, BuilderOp) and op.kind in ("stream", "save", "load") for op in prog.voxel_ops)
+    if streaming or has_stream_op or async_streaming:
+        lines.append("/* streaming window (v1.5): sliding section window over an unbounded world */")
+        lines.append("#define STRIDE_STREAMING 1")
+    if async_streaming:
+        lines.append("/* async streaming (v1.7): worker-pool section generation, frame-budget ticks */")
+        lines.append("#define STRIDE_ASYNC_STREAMING 1")
+    if gpu:
+        lines.append("/* GPU backend (v1.6): OpenGL ES rendering of the expanded mesh */")
+        lines.append("#define STRIDE_GPU_GL 1")
+    if gpu_window:
+        lines.append("/* GPU windowed presentation (v1.7): X11/EGL window surface */")
+        lines.append("#define STRIDE_GPU_WINDOW 1")
+    lines.append('#include "stride_voxel.h"')
+    lines.append("")
+    lines.append(f"/* World '{w.name}': {w.chunks_x * w.chunk_size} x {w.height} x {w.chunks_z * w.chunk_size} blocks */")
+    lines.append("int main(int argc, char **argv) {")
+    lines.append("    (void)argc; (void)argv;  /* accepts (and ignores) --count/--iters for harness compatibility */")
+    lines.append("    if (!voxel_world_init()) { fprintf(stderr, \"world allocation failed\\n\"); return 1; }")
+    lines.append("    voxel_counting_reset();")
+    lines.append("    double terrain_ms = 0.0, initial_light_ms = 0.0, initial_mesh_ms = 0.0;")
+    lines.append("    double build_edits_ms = 0.0, update_ms = 0.0, light_update_ms = 0.0, mesh_update_ms = 0.0, render_ms = 0.0;")
+    lines.append("    double stream_ms = 0.0;")
+    for op in prog.voxel_ops:
+        if isinstance(op, BuilderOp) and op.kind == "simulate":
+            rounds = voxel_option_int(op, "rounds", 100)
+            per_round = voxel_option_int(op, "edits_per_round", 24)
+            seed = voxel_option_int(op, "seed", 42)
+            lines.append("    voxel_counting_begin();")
+            lines.append("    { double e0 = g_sim_edit_ms, u0 = g_sim_update_ms, l0 = g_sim_light_ms, m0 = g_sim_mesh_ms;")
+            lines.append(f"      simulate_building({rounds}, {per_round}, {seed}u);")
+            lines.append("      build_edits_ms += g_sim_edit_ms - e0;")
+            lines.append("      update_ms += g_sim_update_ms - u0;")
+            lines.append("      light_update_ms += g_sim_light_ms - l0;")
+            lines.append("      mesh_update_ms += g_sim_mesh_ms - m0; }")
+            lines.append("    voxel_counting_end();")
+        elif isinstance(op, BuilderOp) and op.kind == "stream":
+            lines.append("    { double t = world_now_ms();")
+            lines.append(f"      voxel_stream_move_to_blocking({op.x}, {op.z}); stream_ms += world_now_ms() - t; }}",)
+        elif isinstance(op, BuilderOp) and op.kind == "save":
+            lines.append("    { double t = world_now_ms();")
+            lines.append('      if (!voxel_stream_save("stride_world.sav")) fprintf(stderr, "stride: save failed\\n"); stream_ms += world_now_ms() - t; }')
+        elif isinstance(op, BuilderOp) and op.kind == "load":
+            lines.append("    { double t = world_now_ms();")
+            lines.append('      if (!voxel_stream_load("stride_world.sav")) fprintf(stderr, "stride: load failed\\n"); stream_ms += world_now_ms() - t; }')
+        elif isinstance(op, BuilderOp):
+            lines.append("    voxel_counting_begin();")
+            lines.append("    { double t = world_now_ms();")
+            lines.append(f"      {gen_voxel_builder_call(op, w)}")
+            lines.append("      build_edits_ms += world_now_ms() - t; }")
+            lines.append("    voxel_counting_end();")
+        elif op == "terrain":
+            lines.append("    { double t = world_now_ms(); generate_terrain(); terrain_ms += world_now_ms() - t; }")
+        elif op == "sunlight":
+            lines.append("    { double t = world_now_ms(); sunlight_full(); initial_light_ms += world_now_ms() - t; }")
+        elif op == "mesh all":
+            lines.append("    { double t = world_now_ms(); mesh_all(); initial_mesh_ms += world_now_ms() - t; }")
+        elif op == "update":
+            lines.append("    { double t = world_now_ms(); world_update_after_edits(); update_ms += world_now_ms() - t;")
+            lines.append("      light_update_ms += g_last_light_ms; mesh_update_ms += g_last_mesh_ms; }")
+        elif op == "render preview":
+            lines.append("    { double t = world_now_ms();")
+            lines.append('      if (!render_preview("voxel_preview.ppm")) fprintf(stderr, "warning: render failed\\n");')
+            lines.append("      render_ms += world_now_ms() - t; }")
+        else:
+            raise StrideError(f"unknown voxel op {op!r}")
+    lines.append("    voxel_counting_end();")
+    lines.append("    uint64_t faces = 0, vertices = 0;")
+    lines.append("    voxel_mesh_stats(&faces, &vertices);")
+    lines.append("    uint64_t quads = voxel_quad_count();")
+    lines.append("    uint64_t border_skips = voxel_meshes_skipped();")
+    lines.append("    uint64_t gpu_update_bytes = voxel_gpu_uploaded_update_bytes();")
+    lines.append("    uint64_t gpu_mesh_bytes = voxel_gpu_mesh_bytes();")
+    lines.append("    uint64_t glow_checksum = voxel_glow_checksum();")
+    lines.append("    double expand_t0 = world_now_ms();")
+    lines.append("    uint64_t expanded_vertices = voxel_expand_mesh();")
+    lines.append("    voxel_gpu_render_preview_frame();  /* no-op stub unless --gpu */")
+    lines.append("    double expand_ms = world_now_ms() - expand_t0;")
+    lines.append("    uint64_t edits_attempted = 0, edits_changed = 0;")
+    lines.append("    voxel_edit_stats(&edits_attempted, &edits_changed);")
+    lines.append("    double total_core_ms = terrain_ms + initial_light_ms + initial_mesh_ms + build_edits_ms + update_ms;")
+    lines.append(
+        '    printf("{\\"time_ms\\":%.3f,\\"total_core_ms\\":%.3f,\\"terrain_ms\\":%.3f,'
+        '\\"initial_light_ms\\":%.3f,\\"initial_mesh_ms\\":%.3f,\\"build_edits_ms\\":%.3f,'
+        '\\"update_ms\\":%.3f,\\"light_update_ms\\":%.3f,\\"mesh_update_ms\\":%.3f,'
+        '\\"render_ms\\":%.3f,\\"faces\\":%llu,\\"vertices\\":%llu,\\"quads\\":%llu,\\"border_skips\\":%llu,\\"gpu_update_bytes\\":%llu,\\"gpu_mesh_bytes\\":%llu,\\"expand_ms\\":%.3f,\\"expanded_vertices\\":%llu,'
+        '\\"edits_attempted\\":%llu,\\"edits_changed\\":%llu,'
+        '\\"block_checksum\\":%llu,\\"light_checksum\\":%llu,\\"mesh_checksum\\":%llu,\\"glow_checksum\\":%llu,\\"stream_ms\\":%.3f,\\"gpu_backend\\":\\"%s\\",\\"gpu_lit_pixels\\":%llu,\\"gpu_render_ms\\":%.3f,\\"gpu_path\\":\\"%s\\"}\\n",'
+    )
+    lines.append(
+        "        total_core_ms, total_core_ms, terrain_ms, initial_light_ms, initial_mesh_ms,"
+    )
+    lines.append(
+        "        build_edits_ms, update_ms, light_update_ms, mesh_update_ms, render_ms,"
+    )
+    lines.append(
+        "        (unsigned long long)faces, (unsigned long long)vertices, (unsigned long long)quads, (unsigned long long)border_skips, (unsigned long long)gpu_update_bytes, (unsigned long long)gpu_mesh_bytes, expand_ms, (unsigned long long)expanded_vertices,"
+    )
+    lines.append(
+        "        (unsigned long long)edits_attempted, (unsigned long long)edits_changed,"
+    )
+    lines.append(
+        "        (unsigned long long)voxel_block_checksum(),"
+        " (unsigned long long)voxel_light_checksum(), (unsigned long long)voxel_mesh_checksum(), (unsigned long long)glow_checksum, stream_ms, voxel_gpu_backend_name(), (unsigned long long)voxel_gpu_lit_pixels(), voxel_gpu_render_ms(), voxel_gpu_path_name());"
+    )
+    lines.append("    return 0;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def gen_validate(kernel: Kernel, prog: Program) -> str:
+    """Runtime index validation for indirect kernels (v1.12).
+
+    Gather kernels (src[idx[i]]): every index must be in [0, count).
+    Scatter kernels (dst[idx[i]] = ...): every index must be in
+    range AND unique -- exactly the condition under which parallel
+    writes cannot race. Both checks are cheap O(n) passes run on
+    every call; the parallel loop is only provably safe because
+    this passes."""
+    ent = kernel_entity(prog, kernel)
+    prefix = ent.name + "_"
+    cn = f"g_{ent.name}_count"
+    gather_idx: list[str] = []
+    for _t, _o, e, _x in kernel.statements:
+        for _s, p in re.findall(r"(\w+)\s*\[\s*(\w+)\s*\[\s*i\s*\]\s*\]", e):
+            if p not in gather_idx:
+                gather_idx.append(p)
+    scatter_idx: list[str] = []
+    for _t, _o, _e, x in kernel.statements:
+        if x and x not in scatter_idx:
+            scatter_idx.append(x)
+    out = [f"static void gen_validate_{kernel.name}(void) {{"]
+    out.append("    /* Runtime-verified indices (v1.12). Scatter requires")
+    out.append("       injectivity; gather requires range. The parallel loop")
+    out.append("       is only provably race-free because this check passes. */")
+    for x in gather_idx:
+        out.append("    {")
+        out.append("        size_t nbad = 0;")
+        out.append(f"        for (size_t i = 0; i < {cn}; i++) {{")
+        out.append(f"            int64_t v = (int64_t)FLD_G_{prefix}{x}(i);  /* global form: no kernel-local pointer here */")
+        out.append(f"            if (v < 0 || (size_t)v >= {cn}) {{")
+        out.append(f"                if (nbad < 3) fprintf(stderr, \"[stride] kernel {kernel.name}: gather index field '{x}'[%zu] = %lld out of range [0,%zu)\\n\", i, (long long)v, {cn});")
+        out.append("                nbad++; }")
+        out.append("        }")
+        out.append(f"        if (nbad) {{ fprintf(stderr, \"[stride] kernel {kernel.name}: %zu bad gather indices; aborting\\n\", nbad); exit(1); }}")
+        out.append("    }")
+    for x in scatter_idx:
+        out.append("    {")
+        out.append(f"        uint8_t *seen = calloc({cn} ? {cn} : 1, 1);")
+        out.append("        if (!seen) exit(1);")
+        out.append("        size_t nbad = 0;")
+        out.append(f"        for (size_t i = 0; i < {cn}; i++) {{")
+        out.append(f"            int64_t v = (int64_t)FLD_G_{prefix}{x}(i);  /* global form: no kernel-local pointer here */")
+        out.append(f"            if (v < 0 || (size_t)v >= {cn}) {{")
+        out.append(f"                if (nbad < 3) fprintf(stderr, \"[stride] kernel {kernel.name}: scatter index field '{x}'[%zu] = %lld out of range [0,%zu)\\n\", i, (long long)v, {cn});")
+        out.append("                nbad++; }")
+        out.append("            else if (seen[v]) {")
+        out.append(f"                if (nbad < 3) fprintf(stderr, \"[stride] kernel {kernel.name}: scatter index %lld duplicated (field '{x}')\\n\", (long long)v);")
+        out.append("                nbad++; }")
+        out.append("            else seen[v] = 1;")
+        out.append("        }")
+        out.append("        free(seen);")
+        out.append(f"        if (nbad) {{ fprintf(stderr, \"[stride] kernel {kernel.name}: scatter index field '{x}' not injective/in-range (%zu bad); aborting\\n\", nbad); exit(1); }}")
+        out.append("    }")
+    out.append("}")
+    return "\n".join(out)
+
+
+def gen_lib_api(prog: Program, ents: list[Entity]) -> list[str]:
+    """Public embedding API (library mode): emitted instead of the
+    harness main(). The host owns the program loop; kernels become
+    callable functions and fields are reachable via accessors."""
+    out: list[str] = []
+    out.append("/* ---- library-mode public API (stride.py --lib) ---- */")
+    out.append("int stride_create_all(void) {")
+    out.append("    if (!stride_alloc_all()) return 0;")
+    out.append("    stride_init_all();")
+    out.append("    return 1;")
+    out.append("}")
+    out.append("")
+    out.append("void stride_destroy(void) {")
+    for ent in ents:
+        prefix = ent.name + "_"
+        scores = field_hotness(prog, ent)
+        hot_fields = [f for f in ent.fields if scores.get(f.name, 0) > 0]
+        cold_fields = [f for f in ent.fields if scores.get(f.name, 0) == 0]
+        out.append("    {")
+        out.append("#if STRIDE_LAYOUT == 1")
+        out.append(f"        free(g_{ent.name}_arena_base); g_{ent.name}_arena_base = 0;")
+        out.append("#elif STRIDE_LAYOUT == 2")
+        if hot_fields:
+            out.append(f"        free(g_{ent.name}_hot); g_{ent.name}_hot = 0;")
+        for f in cold_fields:
+            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+        out.append("#else")
+        for f in ent.fields:
+            out.append(f"        free(g_{prefix}{f.name}); g_{prefix}{f.name} = 0;")
+        out.append("#endif")
+        out.append("    }")
+    out.append("}")
+    out.append("")
+    out.append("void stride_gpu_sync_all(void) {")
+    out.append("#ifdef STRIDE_GPU_COMPUTE")
+    out.append("    gpu_sync_all();")
+    out.append("#endif")
+    out.append("}")
+    out.append("")
+    out.append("void stride_gpu_invalidate_all(void) {")
+    out.append("    /* Host wrote field data directly (e.g. via _data());")
+    out.append("       force re-upload before the next GPU kernel. */")
+    out.append("#ifdef STRIDE_GPU_COMPUTE")
+    for ent in ents:
+        for f in ent.fields:
+            out.append(f"    gpu_tvalid_{ent.name}_{f.name} = 0;")
+    out.append("#endif")
+    out.append("}")
+    out.append("")
+    for ent in ents:
+        prefix = ent.name + "_"
+        out.append(f"size_t stride_{ent.name}_count(void) {{ return g_{ent.name}_count; }}")
+        out.append(f"void stride_{ent.name}_set_count(size_t n) {{ g_{ent.name}_count = n; }}")
+        for f in ent.fields:
+            ct = C_TYPES[f.type]
+            out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void) {{")
+            out.append("#if STRIDE_LAYOUT == 0")
+            out.append(f"    return g_{prefix}{f.name};  /* SoA: contiguous column */")
+            out.append("#else")
+            out.append("    return 0;  /* arena/AoS: use the _at accessor */")
+            out.append("#endif")
+            out.append("}")
+            out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i) {{ return FLD_G_{prefix}{f.name}(i); }}")
+        out.append("")
+    return out
+
+
+def gen_lib_header(prog: Program, stem: str) -> str:
+    """Public header for library mode (paired with the .a archive)."""
+    guard = "STRIDE_LIB_" + re.sub(r"[^A-Za-z0-9]", "_", stem).upper() + "_H"
+    out = [f"#ifndef {guard}", f"#define {guard}", "",
+           "#include <stddef.h>", "#include <stdint.h>", ""]
+    out.append("#ifdef __cplusplus")
+    out.append('extern "C" {')
+    out.append("#endif")
+    out.append("")
+    out.append("int stride_alloc_all(void);")
+    out.append("void stride_init_all(void);")
+    out.append("int stride_create_all(void);")
+    out.append("void stride_destroy(void);")
+    out.append("void stride_gpu_sync_all(void);")
+    out.append("void stride_gpu_invalidate_all(void);")
+    for ent in prog.entities:
+        out.append(f"size_t stride_{ent.name}_count(void);")
+        out.append(f"void stride_{ent.name}_set_count(size_t n);")
+        for f in ent.fields:
+            ct = C_TYPES[f.type]
+            out.append(f"{ct} *stride_{ent.name}_{f.name}_data(void);")
+            out.append(f"{ct} stride_{ent.name}_{f.name}_at(size_t i);")
+    for k in prog.kernels:
+        sig = ", ".join(f"{C_TYPES[p.type]} {p.name}" for p in k.params)
+        out.append(f"void kernel_{k.name}({sig});")
+    out.append("")
+    out.append("#ifdef __cplusplus")
+    out.append("}")
+    out.append("#endif")
+    out.append("")
+    out.append(f"#endif  /* {guard} */")
+    return "\n".join(out) + "\n"
+
+
+def gen_c(prog: Program, streaming: bool = False, gpu: bool = False, gpu_window: bool = False, async_streaming: bool = False, lib_mode: bool = False) -> str:
+    if prog.world is not None:
+        return gen_voxel_c(prog, streaming=streaming, gpu=gpu, gpu_window=gpu_window, async_streaming=async_streaming)
+    ents = prog.entities
+    first = ents[0]
+    lines: list[str] = []
+    lines.append("/* Generated by Stride -- do not edit. */")
+    lines.append("#define _POSIX_C_SOURCE 200809L")
+    lines.append("#include <stddef.h>")
+    lines.append("#include <stdint.h>")
+    lines.append("#include <stdio.h>")
+    lines.append("#include <stdlib.h>")
+    lines.append("#include <string.h>")
+    lines.append("#include <time.h>")
+    lines.append("#include <math.h>")
+    lines.append("#ifdef STRIDE_GPU_COMPUTE")
+    lines.append("#include \"stride_gpu_compute.h\"")
+    lines.append("#endif")
+    lines.append("")
+    lines.append("#ifndef STRIDE_LAYOUT")
+    lines.append("#define STRIDE_LAYOUT 0  /* 0=SoA separate arrays, 1=SoA single arena, 2=hot fields interleaved AoS */")
+    lines.append("#endif")
+    lines.append("#ifndef STRIDE_TILE")
+    lines.append("#define STRIDE_TILE 0  /* cache-blocking tile size in elements; 0 = untiled */")
+    lines.append("#endif")
+    lines.append("#ifdef STRIDE_THREADS")
+    lines.append("#include <omp.h>")
+    lines.append("#endif")
+    lines.append("")
+
+    # ---- per-entity globals, hot structs, access macros ----
+    hot_by_ent: dict[str, list[Field]] = {}
+    for ent in ents:
+        prefix = ent.name + "_"
+        scores = field_hotness(prog, ent)
+        hot_fields = [f for f in ent.fields if scores.get(f.name, 0) > 0]
+        hot_by_ent[ent.name] = hot_fields
+        hot_names = {f.name for f in hot_fields}
+        lines.append(f"static size_t g_{ent.name}_count = {ent.count}ULL;")
+        for f in ent.fields:
+            lines.append(f"static {C_TYPES[f.type]} *restrict g_{prefix}{f.name};")
+        if hot_fields:
+            lines.append("#if STRIDE_LAYOUT == 2")
+            members = "".join(f"{C_TYPES[f.type]} {f.name}; " for f in hot_fields)
+            lines.append(f"typedef struct {{ {members}}} StrideHot_{ent.name};")
+            lines.append(f"static StrideHot_{ent.name} *restrict g_{ent.name}_hot;")
+            lines.append("#endif")
+        for f in ent.fields:
+            if f.name in hot_names:
+                lines.append("#if STRIDE_LAYOUT == 2")
+                lines.append(f"#define FLD_{prefix}{f.name}(i) (g_{ent.name}_hot[i].{f.name})")
+                lines.append(f"#define FLD_G_{prefix}{f.name}(i) (g_{ent.name}_hot[i].{f.name})")
+                lines.append("#else")
+                lines.append(f"#define FLD_{prefix}{f.name}(i) ({f.name}[i])")
+                lines.append(f"#define FLD_G_{prefix}{f.name}(i) (g_{prefix}{f.name}[i])")
+                lines.append("#endif")
+            else:
+                lines.append(f"#define FLD_{prefix}{f.name}(i) ({f.name}[i])")
+                lines.append(f"#define FLD_G_{prefix}{f.name}(i) (g_{prefix}{f.name}[i])")
+        lines.append("")
+
+    lines.append(
+        "static uint32_t rnd_u32(uint32_t x) {\n"
+        "    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;\n"
+        "    x *= 0x846ca68bu; x ^= x >> 16; return x;\n"
+        "}\n"
+    )
+    lines.append(
+        "static void *xaligned_alloc(size_t alignment, size_t bytes) {\n"
+        "    size_t rounded = (bytes + alignment - 1) & ~(alignment - 1);\n"
+        "    return aligned_alloc(alignment, rounded);\n"
+        "}\n"
+    )
+
+    # ---- alloc_all (per entity, variant layout) ----
+    for ent in ents:
+        lines.append(f"static unsigned char *g_{ent.name}_arena_base __attribute__((unused));")
+    lines.append(("int stride_alloc_all(void) {" if lib_mode else "static int alloc_all(void) {"))
+    for ent in ents:
+        prefix = ent.name + "_"
+        cn = f"g_{ent.name}_count"
+        scores = field_hotness(prog, ent)
+        hot_fields = hot_by_ent[ent.name]
+        cold_fields = [f for f in ent.fields if scores.get(f.name, 0) == 0]
+        lines.append("    {")
+        lines.append("#if STRIDE_LAYOUT == 1")
+        arena_order = sorted(ent.fields, key=lambda f: (-scores.get(f.name, 0), ent.fields.index(f)))
+        lines.append("    size_t total = 0, off;")
+        for f in arena_order:
+            lines.append(f"    off = (total + 63) & ~(size_t)63; total = off + {cn} * sizeof({C_TYPES[f.type]});")
+        lines.append("    unsigned char *arena = xaligned_alloc(64, total);")
+        lines.append(f"    g_{ent.name}_arena_base = arena;")
+        lines.append("    if (!arena) return 0;")
+        lines.append("    off = 0;")
+        for f in arena_order:
+            lines.append(f"    g_{prefix}{f.name} = ({C_TYPES[f.type]} *)(arena + ((off + 63) & ~(size_t)63)); off = ((off + 63) & ~(size_t)63) + {cn} * sizeof({C_TYPES[f.type]});")
+        lines.append("#elif STRIDE_LAYOUT == 2")
+        if hot_fields:
+            lines.append(f"    g_{ent.name}_hot = xaligned_alloc(64, {cn} * sizeof(StrideHot_{ent.name}));")
+            lines.append(f"    if (!g_{ent.name}_hot) return 0;")
+        for f in cold_fields:
+            lines.append(f"    g_{prefix}{f.name} = xaligned_alloc(64, {cn} * sizeof({C_TYPES[f.type]}));")
+            lines.append(f"    if (!g_{prefix}{f.name}) return 0;")
+        lines.append("#else")
+        for f in ent.fields:
+            lines.append(f"    g_{prefix}{f.name} = xaligned_alloc(64, {cn} * sizeof({C_TYPES[f.type]}));")
+            lines.append(f"    if (!g_{prefix}{f.name}) return 0;")
+        lines.append("#endif")
+        lines.append("    }")
+    lines.append("    return 1;")
+    lines.append("}")
+    lines.append("")
+
+    # Index-only fields (used solely as gather/scatter indices and
+    # never written by any kernel) init to the identity permutation,
+    # so validation passes by construction in generated examples.
+    index_only: dict[str, set[str]] = {}
+    for ent in ents:
+        targets_e: set[str] = set()
+        reads_e: set[str] = set()
+        for k in prog.kernels:
+            if kernel_entity(prog, k) is not ent:
+                continue
+            for t, _o, e, x in k.statements:
+                targets_e.add(t)
+                if x:
+                    reads_e.add(x)
+                for _src_f, p in re.findall(r"(\w+)\s*\[\s*(\w+)\s*\[\s*i\s*\]\s*\]", e):
+                    reads_e.add(p)
+        index_only[ent.name] = {f.name for f in ent.fields
+                                if f.name in reads_e and f.type in ("i32", "u32") and f.name not in targets_e}
+    # ---- init_all (per entity, same deterministic rule) ----
+    lines.append(("void stride_init_all(void) {" if lib_mode else "static void init_all(void) {"))
+    for ent in ents:
+        prefix = ent.name + "_"
+        cn = f"g_{ent.name}_count"
+        hot_names = {f.name for f in hot_by_ent[ent.name]}
+        for idx, f in enumerate(ent.fields):
+            salt = (idx + 1) * 0x9E3779B1
+            lines.append(f"    for (size_t i = 0; i < {cn}; i++) {{")
+            lines.append(f"        uint32_t h = rnd_u32((uint32_t)i * 2654435761u ^ {salt}u);")
+            if f.name in index_only[ent.name]:
+                rhs = f"({C_TYPES[f.type]})i"  # identity permutation
+            elif f.type in ("f16", "f32", "f64"):
+                rhs = f"({C_TYPES[f.type]})(((h >> 8) * (1.0 / 16777216.0)) * 2.0 - 1.0)"
+            elif f.type.startswith("u"):
+                rhs = f"({C_TYPES[f.type]})h"
+            else:
+                rhs = f"({C_TYPES[f.type]})((int32_t)(h % 1000u))"
+            if f.name in hot_names:
+                lines.append("#if STRIDE_LAYOUT == 2")
+                lines.append(f"        g_{ent.name}_hot[i].{f.name} = {rhs};")
+                lines.append("#else")
+                lines.append(f"        g_{prefix}{f.name}[i] = {rhs};")
+                lines.append("#endif")
+            else:
+                lines.append(f"        g_{prefix}{f.name}[i] = {rhs};")
+            lines.append("    }")
+    lines.append("}")
+    lines.append("")
+
+    lines.append(gen_gpu_state(prog))
+    lines.append("")
+    for kernel in prog.kernels:
+        if kernel_needs_validate(kernel):
+            lines.append(gen_validate(kernel, prog))
+            lines.append("")
+    for kernel in prog.kernels:
+        if gpu_eligible(prog, kernel):
+            lines.append(gen_gpu_exec(kernel, prog))
+            lines.append("")
+        _sync = gen_gpu_cpu_sync(kernel, prog)
+        if _sync:
+            lines.append(_sync)
+            lines.append("")
+    for kernel in prog.kernels:
+        lines.append(gen_kernel(kernel, prog, lib_mode))
+        lines.append("")
+
+    def kernel_call(k: Kernel) -> str:
+        args = ", ".join(default_scalar(p.name, p.type) for p in k.params)
+        return f"kernel_{k.name}({args})"
+
+    if lib_mode:
+        lines.extend(gen_lib_api(prog, ents))
+        return "\n".join(lines) + "\n"
+    lines.append("int main(int argc, char **argv) {")
+    lines.append("    long iters = 100;")
+    lines.append("    for (int a = 1; a < argc; a++) {")
+    count_assigns = " ".join(f"g_{ent.name}_count = v;" for ent in ents)
+    lines.append(f'        if (strcmp(argv[a], "--count") == 0 && a + 1 < argc) {{ size_t v = (size_t)atoll(argv[++a]); {count_assigns} }}')
+    lines.append('        else if (strcmp(argv[a], "--iters") == 0 && a + 1 < argc) iters = atol(argv[++a]);')
+    lines.append("    }")
+    lines.append("    if (!alloc_all()) { fprintf(stderr, \"allocation failed\\n\"); return 1; }")
+    lines.append("    init_all();")
+    lines.append("#ifdef STRIDE_THREADS")
+    lines.append("    omp_set_num_threads(STRIDE_THREADS);")
+    lines.append("#endif")
+    for k in prog.kernels:
+        lines.append(f"    {kernel_call(k)};  /* warmup */")
+    lines.append("    struct timespec t0, t1;")
+    lines.append("    clock_gettime(CLOCK_MONOTONIC, &t0);")
+    lines.append("    for (long it = 0; it < iters; it++) {")
+    for k in prog.kernels:
+        lines.append(f"        {kernel_call(k)};")
+    lines.append("    }")
+    lines.append("    clock_gettime(CLOCK_MONOTONIC, &t1);")
+    lines.append("    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;")
+    lines.append("#ifdef STRIDE_GPU_COMPUTE")
+    lines.append("    gpu_sync_all();  /* resident textures are the truth; refresh CPU arrays */")
+    lines.append("#endif")
+    lines.append("    double checksum = 0.0;")
+    for ent in ents:
+        prefix = ent.name + "_"
+        lines.append(f"    for (size_t i = 0; i < g_{ent.name}_count; i++) {{")
+        terms = " + ".join(f"(double)FLD_G_{prefix}{f.name}(i)" for f in ent.fields)
+        lines.append(f"        checksum += {terms};")
+        lines.append("    }")
+    lines.append(
+        '    printf("{\\"time_ms\\":%.3f,\\"checksum\\":%.9g,\\"count\\":%zu,\\"iters\\":%ld}\\n",'
+        f" ms, checksum, g_{first.name}_count, iters);"
+    )
+    lines.append("    return 0;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Compilation + autotuning
+# --------------------------------------------------------------------------
+
+LAYOUT_NUM = {"soa": 0, "arena": 1, "aos": 2}
+
+
+@dataclass
+class Variant:
+    parallel: bool = True
+    simd: bool = True
+    unroll: int = 8
+    sec_greedy: int | None = None  # voxel programs: STRIDE_SEC_GREEDY_MAX_PALETTE
+    layout: str = "soa"            # soa | arena | aos (entity programs)
+    march: str = "native"          # native | x86-64-v3 | x86-64-v2
+    threads: int = 0               # 0 = OpenMP default (entity programs)
+    tile: int = 0                  # cache-blocking tile (elements); 0 = untiled
+    gpu_compute: bool = False      # GPU offload of entity kernels (ES transform feedback)
+
+    def label(self) -> str:
+        base = f"p{int(self.parallel)}_s{int(self.simd)}_u{self.unroll}"
+        if self.layout != "soa":
+            base += f"_L{self.layout}"
+        if self.march != "native":
+            base += f"_m{self.march}"
+        if self.threads:
+            base += f"_t{self.threads}"
+        if self.tile:
+            base += f"_T{self.tile}"
+        if self.gpu_compute:
+            base += "_gpu"
+        return base if self.sec_greedy is None else f"{base}_g{self.sec_greedy}"
+
+    def defines(self) -> list[str]:
+        defs = []
+        if self.parallel:
+            defs.append("-DSTRIDE_PARALLEL=1")
+        if self.simd:
+            defs.append("-DSTRIDE_SIMD=1")
+        if self.sec_greedy is not None:
+            defs.append(f"-DSTRIDE_SEC_GREEDY_MAX_PALETTE={self.sec_greedy}")
+        if self.layout != "soa":
+            defs.append(f"-DSTRIDE_LAYOUT={LAYOUT_NUM[self.layout]}")
+        if self.threads:
+            defs.append(f"-DSTRIDE_THREADS={self.threads}")
+        if self.tile:
+            defs.append(f"-DSTRIDE_TILE={self.tile}")
+        if self.gpu_compute:
+            defs.append("-DSTRIDE_GPU_COMPUTE=1")
+        return defs
+
+    def compiler_flags(self) -> list[str]:
+        flags = [f"-march={self.march}", "-mtune=native"]
+        if self.unroll:
+            flags += [
+                "-funroll-loops",
+                f"--param=max-unroll-times={self.unroll}",
+                "--param=max-unrolled-insns=800",
+            ]
+        return flags
+
+
+def variant_priority(v: Variant) -> tuple:
+    # Likely winners first, so a tight compile budget still finds a good build.
+    score = 0
+    if v.parallel:
+        score -= 4
+    if v.simd:
+        score -= 4
+    if v.unroll == 8:
+        score -= 2
+    elif v.unroll == 16:
+        score -= 1
+    return (score, v.label())
+
+
+def compile_c(c_path: Path, out_path: Path, variant: Variant, cc: str, extra_libs: list[str] | None = None, extra_flags: list[str] | None = None, lto: bool = True) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_dir = Path(__file__).resolve().parent / "runtime"
+    libs = list(extra_libs or [])
+    if variant.gpu_compute:
+        libs += ["-l:libEGL.so.1", "-l:libGLESv2.so.2"]
+    cmd = [
+        cc, "-O3", "-std=c11",
+        "-Wall", "-Wextra", "-fopenmp", *(["-flto"] if lto else []),
+        "-I", str(runtime_dir),
+        *variant.defines(),
+        *variant.compiler_flags(),
+        *(extra_flags or []),
+        str(c_path), "-o", str(out_path), "-lm", *libs,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise StrideError(
+            f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
+        )
+
+
+def compile_lib(c_path: Path, out_path: Path, variant: Variant, cc: str) -> None:
+    """Library mode: compile generated C to an object and archive it.
+    No LTO (host links under its own flags); GPU-compute EGL/GLES libs
+    are the host's link-time responsibility."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_dir = Path(__file__).resolve().parent / "runtime"
+    obj_path = out_path.parent / (out_path.stem + "_libobj.o")
+    cmd = [
+        cc, "-O3", "-std=c11",
+        "-Wall", "-Wextra", "-fopenmp",
+        "-I", str(runtime_dir),
+        *variant.defines(),
+        *variant.compiler_flags(),
+        "-c", str(c_path), "-o", str(obj_path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise StrideError(
+            f"backend compile failed:\n$ {' '.join(cmd)}\n{result.stderr.strip()}"
+        )
+    ar_result = subprocess.run(["ar", "rcs", str(out_path), str(obj_path)], capture_output=True, text=True)
+    if ar_result.returncode != 0:
+        raise StrideError(f"archive failed: {ar_result.stderr.strip()}")
+    obj_path.unlink(missing_ok=True)
+
+
+def compile_c_pgo(c_path: Path, out_path: Path, variant: Variant, cc: str, extra_libs: list[str] | None = None) -> None:
+    # Two-stage profile-guided build: instrumented binary (no LTO,
+    # for reliable counters) runs the program once on its default
+    # workload, then the shipped binary rebuilds with
+    # -fprofile-use (block layout / branch / inline decisions from
+    # real execution). Falls back to a hard error with the gcc
+    # output if either stage fails.
+    prof_dir = out_path.parent / "pgo_profile"
+    shutil.rmtree(prof_dir, ignore_errors=True)
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    instr_bin = out_path.parent / "pgo_instrumented"
+    compile_c(c_path, instr_bin, variant, cc, extra_libs,
+              extra_flags=[f"-fprofile-generate={prof_dir}"], lto=False)
+    result = subprocess.run([str(instr_bin)], capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        raise StrideError(f"PGO training run failed: {result.stderr.strip()}")
+    print(f"[stride] PGO profile collected ({prof_dir}); rebuilding optimized")
+    compile_c(c_path, out_path, variant, cc, extra_libs,
+              extra_flags=[f"-fprofile-use={prof_dir}", "-fprofile-correction", "-Wno-coverage-mismatch"])
+
+
+def run_bench(binary: Path, count: int, iters: int) -> dict:
+    result = subprocess.run(
+        [str(binary), "--count", str(count), "--iters", str(iters)],
+        capture_output=True, text=True, timeout=600,
+    )
+    if result.returncode != 0:
+        raise StrideError(f"benchmark binary failed: {result.stderr.strip()}")
+    last = result.stdout.strip().splitlines()[-1]
+    return json.loads(last)
+
+
+def autotune(
+    c_path: Path,
+    out_path: Path,
+    cc: str,
+    count: int,
+    tune_iters: int,
+    budget_seconds: float,
+    pgo: bool = False,
+) -> Variant:
+    # Coordinate descent over all build dimensions (parallel, simd,
+    # unroll, data layout, -march, thread count): start from the
+    # shipped default, sweep one dimension at a time keeping the
+    # best value, repeat until a full pass finds no improvement
+    # (beyond a 2% noise guard) or the time budget runs out. This
+    # scales to many dimensions where a full grid would explode,
+    # and likely winners are tried first within each dimension.
+    dims: list[tuple[str, list]] = [
+        ("parallel", [True, False]),
+        ("simd", [True, False]),
+        ("unroll", [8, 16, 4, 32, 0]),
+        ("layout", ["soa", "arena", "aos"]),
+        ("march", ["native", "x86-64-v3", "x86-64-v2"]),
+        ("threads", [0, 2, 4, 1]),
+        ("tile", [0, 16384, 4096, 65536, 262144]),
+        ("gpu_compute", [False, True]),
+    ]
+    tune_dir = out_path.parent / "tune"
+    tune_dir.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    cache: dict[str, float] = {}
+    tried: list[dict] = []
+
+    def bench_median(v: Variant, reps: int) -> float:
+        tmp_bin = tune_dir / v.label()
+        compile_c(c_path, tmp_bin, v, cc)
+        times = sorted(
+            float(run_bench(tmp_bin, count, tune_iters)["time_ms"])
+            for _ in range(reps)
+        )
+        return times[len(times) // 2]
+
+    def evaluate(v: Variant) -> float | None:
+        lbl = v.label()
+        if lbl in cache:
+            return cache[lbl]
+        if cache and time.monotonic() - start > budget_seconds:
+            return None  # budget spent: keep current best
+        ms = bench_median(v, 3)
+        cache[lbl] = ms
+        tried.append({"variant": lbl, "time_ms": ms})
+        print(f"  {lbl:28s} {ms:9.3f} ms")
+        return ms
+
+    best = Variant()
+    best_ms = evaluate(best)
+    assert best_ms is not None
+    print(f"[autotune] descent from {best.label()} at {best_ms:.3f} ms (budget {budget_seconds:.0f}s)...")
+    improved = True
+    while improved:
+        improved = False
+        for dim, values in dims:
+            for val in values:
+                if getattr(best, dim) == val:
+                    continue
+                cand = Variant(**{**{d: getattr(best, d) for d, _ in dims}, dim: val})
+                ms = evaluate(cand)
+                if ms is not None and ms < best_ms * 0.98:
+                    best, best_ms = cand, ms
+                    improved = True
+                    print(f"[autotune] -> {best.label()} at {best_ms:.3f} ms")
+                    break
+    print(f"[autotune] descent winner: {best.label()} at {best_ms:.3f} ms")
+    # Safeguard: fresh median-of-5 head-to-head against the shipped
+    # default, so tune-scale noise can never make the result worse
+    # than what we would have shipped without tuning.
+    default = Variant()
+    if best.label() != default.label():
+        ms_best = bench_median(best, 5)
+        ms_def = bench_median(default, 5)
+        print(f"[autotune] verify (median-of-5): {best.label()} {ms_best:.3f} ms vs default {ms_def:.3f} ms")
+        if ms_def < ms_best:
+            print("[autotune] default wins verification; shipping default")
+            best, best_ms = default, ms_def
+        else:
+            best_ms = ms_best
+    print(f"[autotune] winner: {best.label()} at {best_ms:.3f} ms")
+    if pgo:
+        compile_c_pgo(c_path, out_path, best, cc)
+    else:
+        compile_c(c_path, out_path, best, cc)
+    config = {
+        "winner": {
+            "parallel": best.parallel,
+            "simd": best.simd,
+            "unroll": best.unroll,
+            "layout": best.layout,
+            "march": best.march,
+            "threads": best.threads,
+        },
+        "winner_time_ms": best_ms,
+        "tune_count": count,
+        "tune_iters": tune_iters,
+        "search": "coordinate descent",
+        "tried": tried,
+    }
+    (out_path.parent / "tuned_config.json").write_text(json.dumps(config, indent=2) + "\n")
+    return best
+
+
+def autotune_voxel(
+    c_path: Path,
+    out_path: Path,
+    cc: str,
+    budget_seconds: float,
+    reps: int,
+    extra_libs: list[str] | None = None,
+    pgo: bool = False,
+) -> Variant:
+    # Search the per-section greedy-meshing palette threshold (the
+    # STRIDE_SEC_GREEDY_MAX_PALETTE knob). Objective: median
+    # total_core_ms over `reps` full runs. The shipped default (3)
+    # is tried first, then likely contenders. Parallel/SIMD/unroll
+    # stay at their defaults: threshold is the dimension this
+    # search exists for (roadmap: autotuner-chosen thresholds).
+    thresholds = [3, 0, 2, 4, 6, 1, 99]
+    tune_dir = out_path.parent / "tune"
+    tune_dir.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    best: Variant | None = None
+    best_ms: float | None = None
+    tried: list[dict] = []
+
+    print(f"[autotune-voxel] searching {len(thresholds)} palette thresholds (budget {budget_seconds:.0f}s, reps {reps})...")
+    for t in thresholds:
+        elapsed = time.monotonic() - start
+        if best is not None and elapsed > budget_seconds:
+            print(f"[autotune-voxel] budget reached after {elapsed:.1f}s; keeping best so far")
+            break
+        v = Variant(parallel=True, simd=True, unroll=8, sec_greedy=t)
+        tmp_bin = tune_dir / v.label()
+        compile_c(c_path, tmp_bin, v, cc, extra_libs)
+        totals: list[float] = []
+        init_mesh: list[float] = []
+        for _ in range(reps):
+            stats = run_bench(tmp_bin, 1, 1)
+            totals.append(float(stats["total_core_ms"]))
+            init_mesh.append(float(stats["initial_mesh_ms"]))
+        totals.sort()
+        init_mesh.sort()
+        ms = totals[len(totals) // 2]
+        im = init_mesh[len(init_mesh) // 2]
+        tried.append({"variant": v.label(), "sec_greedy_max_palette": t,
+                      "total_core_ms": ms, "initial_mesh_ms": im})
+        print(f"  g<={t:<3} total {ms:9.3f} ms   initial_mesh {im:7.3f} ms")
+        # Rank by initial_mesh: it is the only phase the threshold
+        # controls (edit remeshes are always bit-row), so total_core
+        # would only add cross-phase measurement noise to the choice.
+        if best_ms is None or im < best_ms:
+            best, best_ms = v, im
+
+    assert best is not None
+    print(f"[autotune-voxel] winner: palette<={best.sec_greedy} at {best_ms:.3f} ms median initial mesh")
+    if pgo:
+        compile_c_pgo(c_path, out_path, best, cc, extra_libs)
+    else:
+        compile_c(c_path, out_path, best, cc, extra_libs)
+    config = {
+        "winner": {"sec_greedy_max_palette": best.sec_greedy,
+                   "parallel": best.parallel, "simd": best.simd, "unroll": best.unroll},
+        "winner_initial_mesh_ms": best_ms,
+        "reps": reps,
+        "tried": tried,
+    }
+    (out_path.parent / "tuned_config.json").write_text(json.dumps(config, indent=2) + "\n")
+    return best
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="stride", description="Stride compiler v0.1")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("compile", help="compile a .stride program")
+    c.add_argument("input")
+    c.add_argument("-o", "--output", required=True)
+    c.add_argument("--emit-c", help="also write the generated C to this path")
+    c.add_argument("--cc", default=os.environ.get("CC", "gcc"))
+    c.add_argument("--tune", action="store_true", help="autotune build variants")
+    c.add_argument("--pgo", action="store_true", help="profile-guided build: instrumented run, then optimized rebuild")
+    c.add_argument("--tune-count", type=int, default=1_000_000)
+    c.add_argument("--tune-iters", type=int, default=20)
+    c.add_argument("--tune-reps", type=int, default=5, help="repetitions per variant for --tune on voxel programs")
+    c.add_argument("--sec-greedy", type=int, default=None, help="voxel programs: per-section greedy palette threshold (STRIDE_SEC_GREEDY_MAX_PALETTE)")
+    c.add_argument("--streaming", action="store_true", help="voxel programs: sliding-window streaming worlds (STRIDE_STREAMING)")
+    c.add_argument("--gpu", action="store_true", help="voxel programs: OpenGL ES GPU backend, headless EGL rendering (STRIDE_GPU_GL; links EGL/GLESv2)")
+    c.add_argument("--gpu-window", action="store_true", help="voxel programs: --gpu plus X11 windowed presentation API (STRIDE_GPU_WINDOW; links X11)")
+    c.add_argument("--async-streaming", action="store_true", help="voxel programs: worker-pool async section generation with frame budgets (STRIDE_ASYNC_STREAMING; links pthread)")
+    c.add_argument(
+        "--budget-seconds", type=float, default=86400.0,
+        help="autotuning budget (default 86400 = 24h max)",
+    )
+    c.add_argument("--no-parallel", action="store_true")
+    c.add_argument("--no-simd", action="store_true")
+    c.add_argument("--unroll", type=int, default=8)
+    c.add_argument("--layout", choices=["soa", "arena", "aos"], default="soa", help="entity programs: field layout (soa | arena | aos hot pack)")
+    c.add_argument("--march", default="native", help="entity programs: -march level (native | x86-64-v3 | x86-64-v2)")
+    c.add_argument("--threads", type=int, default=0, help="entity programs: OpenMP thread count (0 = default)")
+    c.add_argument("--tile", type=int, default=0, help="entity programs: loop tile size in elements (0 = untiled)")
+    c.add_argument("--gpu-compute", action="store_true", help="entity programs: offload kernels to the GPU (OpenGL ES transform feedback; f32/i32/u32 fields only)")
+    c.add_argument("--lib", action="store_true", help="entity programs: build a static library (.a + generated .h) exposing kernels and fields for embedding in a host program (no harness main)")
+
+    args = parser.parse_args(argv)
+
+    src_path = Path(args.input)
+    try:
+        source = src_path.read_text()
+        prog = parse(source, str(src_path))
+    except StrideError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"error: cannot read {src_path}: {e}", file=sys.stderr)
+        return 1
+
+    out_path = Path(args.output)
+    build_dir = out_path.parent / "stride_build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    c_path = build_dir / (out_path.stem + ".generated.c")
+    gpu_libs = ["-l:libEGL.so.1", "-l:libGLESv2.so.2"] if (args.gpu or args.gpu_window) else None
+    if gpu_libs is not None and args.gpu_window:
+        gpu_libs = gpu_libs + ["-l:libX11.so.6"]
+    if args.async_streaming:
+        gpu_libs = (gpu_libs or []) + ["-pthread"]
+    c_code = gen_c(prog, streaming=args.streaming, gpu=(args.gpu or args.gpu_window), gpu_window=args.gpu_window, async_streaming=args.async_streaming, lib_mode=args.lib)
+    c_path.write_text(c_code)
+    if args.emit_c:
+        Path(args.emit_c).write_text(c_code)
+        print(f"[stride] generated C -> {args.emit_c}")
+
+    if args.gpu_compute and prog.world is None:
+        for k in prog.kernels:
+            if kernel_has_scatter(k):
+                print(f"[stride] warning: kernel {k.name} scatters through a data-dependent index; "
+                      "transform feedback cannot scatter, so it runs on CPU (validated, parallel)")
+            elif not gpu_eligible(prog, k):
+                print(f"[stride] warning: kernel {k.name} uses fields/params outside f32/i32/u32; "
+                      "GPU offload skipped for it (runs on CPU)")
+    if args.lib and prog.world is not None:
+        print("error: --lib is for entity programs (voxel programs build executables)", file=sys.stderr)
+        return 1
+    if args.lib and (args.tune or args.pgo):
+        print("error: --lib cannot be combined with --tune/--pgo (autotuning targets the harness executable; choose build flags explicitly)", file=sys.stderr)
+        return 1
+    try:
+        if args.lib:
+            lib_variant = Variant(
+                parallel=not args.no_parallel,
+                simd=not args.no_simd,
+                unroll=args.unroll,
+                layout=args.layout,
+                march=args.march,
+                threads=args.threads,
+                tile=args.tile,
+                gpu_compute=args.gpu_compute,
+            )
+            compile_lib(c_path, out_path, lib_variant, args.cc)
+            header_path = out_path.with_suffix(".h") if out_path.suffix == ".a" else out_path.with_name(out_path.name + ".h")
+            header_path.write_text(gen_lib_header(prog, out_path.stem))
+            print(f"[stride] library header -> {header_path}")
+            if lib_variant.gpu_compute:
+                print("[stride] note: host program must link -l:libEGL.so.1 -l:libGLESv2.so.2 (GPU-resident kernels)")
+        elif args.tune:
+            if prog.world is not None:
+                autotune_voxel(c_path, out_path, args.cc, args.budget_seconds, args.tune_reps, gpu_libs, pgo=args.pgo)
+            else:
+                autotune(c_path, out_path, args.cc, args.tune_count, args.tune_iters, args.budget_seconds, pgo=args.pgo)
+        else:
+            variant = Variant(
+                parallel=not args.no_parallel,
+                simd=not args.no_simd,
+                unroll=args.unroll,
+                sec_greedy=args.sec_greedy,
+                layout=args.layout,
+                march=args.march,
+                threads=args.threads,
+                tile=args.tile,
+                gpu_compute=args.gpu_compute,
+            )
+            if args.pgo:
+                compile_c_pgo(c_path, out_path, variant, args.cc, gpu_libs)
+            else:
+                compile_c(c_path, out_path, variant, args.cc, gpu_libs)
+    except StrideError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    print(f"[stride] built {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

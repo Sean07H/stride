@@ -1,0 +1,12 @@
+// Gather: out[i] = val[perm[i]] * dt -- reads through a data-dependent
+// index. Always parallel-safe (pure reads); perm is an index-only
+// field, so it initializes to the identity permutation.
+entity Node count = 1000000 {
+    val: f32
+    perm: u32
+    out: f32
+}
+
+kernel gather(dt: f32) {
+    out[i] = val[perm[i]] * dt
+}

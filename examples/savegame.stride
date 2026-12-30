@@ -1,0 +1,50 @@
+// Disk-backed saves in Stride (v1.7).
+//
+// Builds the terrain world, applies a deterministic building
+// simulation (player-style edits), saves the whole game state
+// (window sections + spill store + window origin) to
+// stride_world.sav, streams 512 blocks away, then loads the save
+// back. The final JSON checksums must equal the post-simulation
+// state — discarding the streamed-away world entirely. Compile
+// with --async-streaming to stage the stream move on the worker
+// pool; the resulting checksums are identical either way.
+//
+// Try: stride.py compile examples/savegame.stride && ./savegame
+
+world VoxelWorld {
+  chunks_x = 8
+  chunks_z = 8
+  chunk_size = 16
+  height = 64
+
+  blocks {
+    air = 0
+    grass = 1
+    dirt = 2
+    stone = 3
+    wood = 4
+    leaves = 5
+    glass = 6
+    planks = 7
+    sand = 8
+    brick = 9
+    lamp = 10
+  }
+}
+
+build {
+  terrain
+  sunlight
+  mesh all
+
+  simulate {
+    rounds = 50
+    edits_per_round = 24
+    seed = 42
+  }
+
+  // Snapshot the edited world, travel far away, restore from disk.
+  save game
+  stream to (576, 320)
+  load game
+}

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Stride in-tree test suite.
+
+Codifies the checksum / checker / runtime-abort / library-mode battery
+that otherwise lives in session history. Run from anywhere:
+
+    python3 tests/run_tests.py
+
+Builds into a temp dir; prints PASS/FAIL per case; exit 1 on failure.
+GPU cases need the usual EGL/GLESv2 libs; GL-demo smoke needs xvfb-run
+(skipped cleanly when unavailable). Extends as features land (S3+).
+"""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = Path(tempfile.mkdtemp(prefix="stride_tests_"))
+NPASS = NFAIL = 0
+FAILURES = []
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def check(name, cond, extra=""):
+    global NPASS, NFAIL
+    if cond:
+        NPASS += 1
+        print(f"  ok   {name}")
+    else:
+        NFAIL += 1
+        FAILURES.append(name)
+        print(f"  FAIL {name} {extra}")
+
+
+def build(src, out_name, *extra):
+    out = BUILD / out_name
+    p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src), *extra,
+            "-o", str(out)], cwd=ROOT)
+    assert p.returncode == 0, (src, p.stderr[-1500:])
+    return out
+
+
+def runj(binary, *args):
+    p = sh([str(binary), *args])
+    assert p.returncode == 0, (binary, p.stderr[-500:])
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def fmt(v):
+    return "%.9g" % v
+
+
+def write_src(name, text):
+    p = BUILD / name
+    p.write_text(text)
+    return p
+
+
+def src_of(rel):
+    return ROOT / "examples" / rel
+
+
+# ---------------------------------------------------------------- goldens
+print("== golden checksums (harness) ==")
+b = build(src_of("particles.stride"), "p_cpu")
+check("particles CPU 999657169", fmt(runj(b)["checksum"]) == "999657169")
+b = build(src_of("particles.stride"), "p_gpu", "--gpu-compute")
+check("particles GPU-resident 999657169", fmt(runj(b)["checksum"]) == "999657169")
+b = build(src_of("stencil.stride"), "st")
+check("stencil 1000x3", fmt(runj(b, "--count", "1000", "--iters", "3")["checksum"]) == "35.5016912")
+b = build(src_of("multi.stride"), "mu")
+check("multi 1000x3", fmt(runj(b, "--count", "1000", "--iters", "3")["checksum"]) == "37.3702953")
+g_cpu = fmt(runj(build(src_of("gather.stride"), "g_cpu"))["checksum"])
+g_gpu = fmt(runj(build(src_of("gather.stride"), "g_gpu", "--gpu-compute"))["checksum"])
+check("gather CPU==GPU", g_cpu == g_gpu, f"{g_cpu} vs {g_gpu}")
+s_cpu = fmt(runj(build(src_of("scatter.stride"), "s_cpu"))["checksum"])
+s_gpu = fmt(runj(build(src_of("scatter.stride"), "s_gpu", "--gpu-compute"))["checksum"])
+check("scatter CPU==GPU-build (CPU-only scatter)", s_cpu == s_gpu)
+check("gather==scatter identity value", g_cpu == s_cpu == "4.99999501e+11")
+b = build(src_of("minecraft.stride"), "vox")
+r = runj(b)
+check("voxel faces/mesh/light/glow", r["faces"] == 77393
+      and r["mesh_checksum"] == 14099177556451833198
+      and r["light_checksum"] == 3407960337522417501
+      and r["glow_checksum"] == 3307403410167886263)
+p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-I", str(ROOT / "runtime"),
+        str(src_of("physics_demo.c")), "-o", str(BUILD / "phys"), "-lm", "-lpthread"])
+check("physics demo builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+if p.returncode == 0:
+    p = sh([str(BUILD / "phys")])
+    check("physics demo PASS", p.returncode == 0 and "PASS physics demo" in p.stdout)
+
+# ------------------------------------------------- indirect (twins/aborts)
+print("== indirect indexing: permuted round-trip + runtime aborts ==")
+ENT9 = """entity Node count = 1009 {
+    val: f32
+    perm: u32
+    inv: u32
+    out: f32
+    back: f32
+    w: f32
+}
+
+"""
+TWIN_A = ENT9 + """kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}
+
+kernel gatherback() {
+    back[i] = out[inv[i]]
+}
+
+kernel weight() {
+    w[i] = back[i] * (i * 1.0)
+}
+"""
+TWIN_B = ENT9 + """kernel initperm() {
+    perm[i] = i
+}
+
+kernel shuffle() {
+    perm[i] = (perm[i] * 2) % 1009
+}
+
+kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}
+
+kernel gatherback() {
+    back[i] = out[inv[i]]
+}
+
+kernel weight() {
+    w[i] = back[i] * (i * 1.0)
+}
+"""
+TWIN_C = ENT9 + """kernel initperm() {
+    perm[i] = i
+}
+
+kernel shuffle() {
+    perm[i] = (perm[i] * 2) % 1009
+}
+
+kernel buildinv() {
+    inv[perm[i]] = i
+}
+
+kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}
+
+kernel gatherback() {
+    back[i] = out[perm[i]]
+}
+
+kernel weight() {
+    w[i] = back[i] * (i * 1.0)
+}
+"""
+sums = {}
+for tag, text in (("A", TWIN_A), ("B", TWIN_B), ("C", TWIN_C)):
+    sums[tag] = runj(build(write_src(f"twin{tag}.stride", text), f"twin{tag}"))["checksum"]
+check("twinC (permuted round-trip) == twinA bit-exact", sums["C"] == sums["A"],
+      f"{sums['C']:.9g} vs {sums['A']:.9g}")
+check("twinB differs (permutation applied)", abs(sums["A"] - sums["B"]) > 1.0)
+
+BAD_SCATTER = """entity Node count = 1000 {
+    val: f32
+    perm: u32
+    out: f32
+}
+kernel bad() {
+    perm[i] = 0
+}
+kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}
+"""
+BAD_GATHER = """entity Node count = 1000000 {
+    val: f32
+    perm: u32
+    out: f32
+}
+kernel bad() {
+    perm[i] = 2000000
+}
+kernel gather(dt: f32) {
+    out[i] = val[perm[i]] * dt
+}
+"""
+for name, text, needle in (("badscatter aborts", BAD_SCATTER, "duplicated"),
+                           ("badgather aborts", BAD_GATHER, "out of range")):
+    b = build(write_src(name.split()[0] + ".stride", text), name.split()[0])
+    p = sh([str(b)])
+    check(name, p.returncode != 0 and needle in p.stderr, p.stderr[:160])
+
+BIGSEED = """entity Node count = 20000000 {
+    val: f32
+    perm: u32
+    out: f32
+}
+kernel seed() {
+    perm[i] = i
+}
+kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}
+"""
+# (float)i regression: identity seeding must stay bijective past 2^24.
+b = build(write_src("bigseed.stride", BIGSEED), "bigseed")
+p = sh([str(b), "--iters", "1"])
+big_ok = False
+if p.returncode == 0:
+    big_ok = fmt(json.loads(p.stdout.strip().splitlines()[-1])["checksum"]) == "1.9999999e+14"
+check("bigseed 20M identity scatter passes", big_ok, p.stderr[:200])
+
+# ------------------------------------------------------- checker rejections
+print("== checker rejections (compile must fail) ==")
+REJ_ENT = """entity Node count = 1000 {
+    val: f32
+    %s
+    out: f32
+}
+
+"""
+REJECTIONS = {
+    "a_compound": ("perm: u32", "    out[perm[i]] += val[i]\n", "requires '='"),
+    "b_readtarget": ("perm: u32", "    out[perm[i]] = out[i] * dt\n", "is read by this kernel"),
+    "c_gatherwr": ("perm: u32", "    val[i] = val[perm[i]] * dt\n", "from a field this kernel writes"),
+    "d_ftype": ("perm: f32", "    out[perm[i]] = val[i] * dt\n", "must be i32 or u32"),
+    "e_mix": ("perm: u32", "    out[i] = val[perm[i]] * dt + val[i + 1]\n", "cannot be mixed"),
+    "f_idxwritten": ("perm: u32", "    perm[i] = perm[i] + 1\n    out[perm[i]] = val[i] * dt\n", "is written by this kernel"),
+    "g_twoscatter": ("perm: u32", "    out[perm[i]] = val[i]\n    out[perm[i]] = val[i] * dt\n", "multiple scatter"),
+    "h_unknownidx": ("perm: u32", "    out[nope[i]] = val[i] * dt\n", "unknown index field"),
+    "i_stencilwr": ("perm: u32", "    out[i] = out[i + 1] * dt\n", "stencil read"),
+}
+for name, (permdecl, body, needle) in REJECTIONS.items():
+    text = (REJ_ENT % permdecl) + "kernel k(dt: f32) {\n" + body + "}\n"
+    src = write_src(f"rej_{name}.stride", text)
+    p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src),
+            "-o", str(BUILD / "rej_x")], cwd=ROOT)
+    check(f"reject {name}", p.returncode != 0 and needle in p.stderr,
+          p.stderr.strip()[:160])
+
+# ------------------------------------------------------------- library mode
+print("== library mode ==")
+LIB_HOST = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "particles_lib.h"
+int main(int argc, char **argv) {
+    size_t count = argc > 1 ? (size_t)atoll(argv[1]) : 200000;
+    long frames = argc > 2 ? atol(argv[2]) : 120;
+    stride_Particles_set_count(count);
+    if (!stride_create_all()) return 1;
+    kernel_step(0.016f, 0.999f);  /* warmup, mirrors harness */
+    for (long f = 0; f < frames; f++) kernel_step(0.016f, 0.999f);
+    stride_gpu_sync_all();
+    double checksum = 0.0;
+    for (size_t i = 0; i < stride_Particles_count(); i++)
+        checksum += (double)stride_Particles_x_at(i) + (double)stride_Particles_y_at(i)
+            + (double)stride_Particles_z_at(i) + (double)stride_Particles_vx_at(i)
+            + (double)stride_Particles_vy_at(i) + (double)stride_Particles_vz_at(i)
+            + (double)stride_Particles_ax_at(i) + (double)stride_Particles_ay_at(i)
+            + (double)stride_Particles_az_at(i) + (double)stride_Particles_mass_at(i)
+            + (double)stride_Particles_life_at(i);
+    printf("{\"checksum\":%.9g}\n", checksum);
+    stride_destroy();
+    return 0;
+}
+"""
+lib_a = build(src_of("particles.stride"), "particles_lib.a", "--lib")
+check("lib archive+header", lib_a.exists() and (BUILD / "particles_lib.h").exists())
+host_c = write_src("lib_host.c", LIB_HOST)
+p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+        str(host_c), str(lib_a), "-o", str(BUILD / "lib_host"), "-lm"])
+check("lib host links+runs", p.returncode == 0, p.stderr[-300:] if p.returncode else "")
+if p.returncode == 0:
+    lv = runj(BUILD / "lib_host", "200000", "120")["checksum"]
+    hv = runj(build(src_of("particles.stride"), "p_h2"), "--count", "200000", "--iters", "120")["checksum"]
+    check("lib==harness bit-exact", lv == hv, f"{lv:.9g} vs {hv:.9g}")
+p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src_of("particles.stride")),
+        "--lib", "--tune", "-o", str(BUILD / "x.a")], cwd=ROOT)
+check("--lib --tune rejected", p.returncode == 1 and "--lib cannot be combined" in p.stderr)
+p = sh(["python3", str(ROOT / "stride.py"), "compile", str(src_of("minecraft.stride")),
+        "--lib", "-o", str(BUILD / "x.a")], cwd=ROOT)
+check("--lib voxel rejected", p.returncode == 1 and "--lib is for entity programs" in p.stderr)
+
+# ------------------------------------------------------------ GL demo smoke
+print("== graphics embedding demo (headless) ==")
+if shutil.which("xvfb-run"):
+    p = sh(["gcc", "-O3", "-march=native", "-std=c11", "-fopenmp", f"-I{BUILD}",
+            f"-I{ROOT}", f"-I{ROOT / 'runtime'}", str(src_of("lib_demo_gl.c")),
+            str(lib_a), "-o", str(BUILD / "lib_demo_gl"), "-lm", "-lX11"])
+    check("lib_demo_gl builds", p.returncode == 0, p.stderr[-400:] if p.returncode else "")
+    if p.returncode == 0:
+        env = dict(__import__("os").environ, STRIDE_DEMO_FRAMES="10")
+        p = sh(["xvfb-run", "-a", str(BUILD / "lib_demo_gl"), "20000"],
+               env=env, timeout=120)
+        check("lib_demo_gl runs 10 frames headless",
+              p.returncode == 0 and "ok frames=10" in p.stdout, p.stderr[:200])
+else:
+    print("  skip (no xvfb-run)")
+
+print(f"\n== {NPASS} passed, {NFAIL} failed ==")
+if FAILURES:
+    print("failures:", ", ".join(FAILURES))
+sys.exit(1 if NFAIL else 0)

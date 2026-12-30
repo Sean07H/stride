@@ -1,0 +1,14 @@
+// Scatter: out[perm[i]] = val[i] * dt -- writes through a data-dependent
+// index. Parallel-safe only because perm is injective: the generated
+// validator proves it at runtime (range + uniqueness) on every call,
+// else the program aborts before the loop. perm initializes to the
+// identity permutation, so validation passes by construction here.
+entity Node count = 1000000 {
+    val: f32
+    perm: u32
+    out: f32
+}
+
+kernel scatter(dt: f32) {
+    out[perm[i]] = val[i] * dt
+}

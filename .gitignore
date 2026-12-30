@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+stride_build/
+tune/
+pgo_profile/
+*.o
+*.generated.c
+*_lib.a
+*_lib.h
+voxel_fast
+voxel_naive
+voxel_rust
+particles_fast
+lib_demo
+lib_demo_gl

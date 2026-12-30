@@ -1,0 +1,60 @@
+{
+  "winner": {
+    "parallel": true,
+    "simd": true,
+    "unroll": 8
+  },
+  "winner_time_ms": 26.7,
+  "tune_count": 1000000,
+  "tune_iters": 20,
+  "tried": [
+    {
+      "variant": "p1_s1_u8",
+      "time_ms": 26.7
+    },
+    {
+      "variant": "p1_s1_u16",
+      "time_ms": 27.526
+    },
+    {
+      "variant": "p1_s1_u0",
+      "time_ms": 29.015
+    },
+    {
+      "variant": "p0_s1_u8",
+      "time_ms": 58.554
+    },
+    {
+      "variant": "p1_s0_u8",
+      "time_ms": 77.504
+    },
+    {
+      "variant": "p0_s1_u16",
+      "time_ms": 50.68
+    },
+    {
+      "variant": "p1_s0_u16",
+      "time_ms": 100.327
+    },
+    {
+      "variant": "p0_s1_u0",
+      "time_ms": 64.604
+    },
+    {
+      "variant": "p1_s0_u0",
+      "time_ms": 92.235
+    },
+    {
+      "variant": "p0_s0_u8",
+      "time_ms": 55.078
+    },
+    {
+      "variant": "p0_s0_u16",
+      "time_ms": 58.367
+    },
+    {
+      "variant": "p0_s0_u0",
+      "time_ms": 62.955
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+// Multi-entity programs in Stride (v1.10).
+//
+// Two entity types, each with its own columns and count. A
+// kernel names its entity as the first (bare) parameter:
+//   kernel move_b(Ball, dt: f32) { ... }
+// Kernels without a selector run on the first declared entity,
+// so single-entity programs are unchanged. The harness calls
+// every kernel once per iteration (declaration order) after a
+// warmup pass. --count sets every entity's count.
+//
+// Try: stride.py compile examples/multi.stride
+
+entity Particle count = 100000 {
+  x: f32
+  vx: f32
+}
+
+entity Ball count = 50000 {
+  px: f32
+  pvx: f32
+  energy: f32
+}
+
+kernel drift_p(Particle, dt: f32) {
+  x[i] = x[i] + vx[i] * dt
+}
+
+kernel bounce_b(Ball, dt: f32) {
+  px[i] = px[i] + pvx[i] * dt
+  energy[i] = energy[i] * 0.999
+}
