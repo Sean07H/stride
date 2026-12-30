@@ -1,0 +1,275 @@
+diff --git a/.gitignore b/.gitignore
+index d0eb6a2..8266a7b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -27,3 +27,12 @@ lib_demo_gl
+ /particles_aos
+ /gmon.out
+ /gpu_preview.ppm
++
++# demo run artifacts (relative paths)
++dyn_demo_enemy.bin*
++stride_demo_*
++stride_play_save*
++stride_save_demo.sav
++stride_spill_demo.bin
++stride_garbage.sav
++stride_trunc.sav
+diff --git a/PLAN.md b/PLAN.md
+index 16f9439..a25e986 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -340,3 +340,14 @@ plain `free()` on `_aligned_malloc` buffers (real bug, Linux-masked). Round-4
+ fixes: `xaligned_free` symmetry in stride.py, darwin sysctlbyname in
+ stride_voxel.h, suite `HAVE_X11` probe guards + full-toolchain LLVM gating.
+ Windows/macOS boxes stay unticked until rerun goes green.
++
++
++**Fourth CI run (2026-12-29): Linux GREEN again; Windows 58 passed / 11 failed;
++macOS stuck queued (runner backlog).** Windows clusters: X11 cells failed instead
++of skipping (probe only checked header existence; MSYS2 libX11 declares
++`XLookupKeySym`), MinGW lacks `_SC_NPROCESSORS_ONLN`, MSYS2 GCC has no
++libasan/libubsan, `--werror` checks false-failed on the `.exe` suffix, and
++`lib_demo_dyn` save/load failed because MinGW exes don't translate `/tmp/...`
++paths. Round-5 fixes: probe compiles `stride_runtime.h` itself (+ KeySym macro
++for MinGW), general sysconf fallback, ASan probe-and-skip, `_exe_exists`, demo
++paths made relative. Rerun pending.
+diff --git a/examples/lib_demo_dyn.c b/examples/lib_demo_dyn.c
+index f37cbdd..39524c1 100644
+--- a/examples/lib_demo_dyn.c
++++ b/examples/lib_demo_dyn.c
+@@ -53,16 +53,16 @@ int main(void) {
+     /* Save/load round-trip with scribbling in between. */
+     float snap[16];
+     for (size_t i = 0; i < 16; i++) snap[i] = stride_Enemy_x_at(i);
+-    CHECK(stride_Enemy_save("/tmp/dyn_demo_enemy.bin") == 0, "enemy save");
++    CHECK(stride_Enemy_save("dyn_demo_enemy.bin") == 0, "enemy save");
+     stride_Enemy_x_set(0, -1.0);
+     stride_Enemy_remove(0);
+-    CHECK(stride_Enemy_load("/tmp/dyn_demo_enemy.bin") == 0, "enemy load");
++    CHECK(stride_Enemy_load("dyn_demo_enemy.bin") == 0, "enemy load");
+     CHECK(stride_Enemy_count() == 255, "enemy count restored by load");
+     int snap_ok = 1;
+     for (size_t i = 0; i < 16; i++)
+         if (stride_Enemy_x_at(i) != snap[i]) snap_ok = 0;
+     CHECK(snap_ok, "enemy fields restored by load");
+-    CHECK(stride_Enemy_load("/tmp/dyn_demo_enemy.bin.missing") != 0,
++    CHECK(stride_Enemy_load("dyn_demo_enemy.bin.missing") != 0,
+           "load of missing file rejected");
+ 
+     /* Bullet pool: spawn, step, kill an enemy (relink), compact. */
+diff --git a/examples/lib_demo_services.c b/examples/lib_demo_services.c
+index d8f61ce..1845f36 100644
+--- a/examples/lib_demo_services.c
++++ b/examples/lib_demo_services.c
+@@ -109,7 +109,7 @@ int main(void) {
+           "stats reset zeroes");
+ 
+     /* ---- asset loaders ---- */
+-    const char *csv_path = "/tmp/stride_demo_assets.csv";
++    const char *csv_path = "stride_demo_assets.csv";
+     FILE *f = fopen(csv_path, "w");
+     CHECK(f != NULL, "write csv fixture");
+     if (f) { fputs("1.5, -2.25, 3\n4,5.5\n", f); fclose(f); }
+@@ -124,14 +124,14 @@ int main(void) {
+               fabs(vals[4] - 5.5) < 1e-9, "csv values correct");
+     }
+     free(text);
+-    CHECK(stride_read_text("/tmp/stride_demo_missing_xyz.txt") == NULL,
++    CHECK(stride_read_text("stride_demo_missing_xyz.txt") == NULL,
+           "missing file -> NULL");
+     double dummy[4];
+     CHECK(stride_parse_csv("not a number", dummy, 4) == -1,
+           "non-numeric csv -> -1");
+ 
+     /* ---- audio hook: tone -> WAV sink through the callback ---- */
+-    const char *wav_path = "/tmp/stride_demo_tone.wav";
++    const char *wav_path = "stride_demo_tone.wav";
+     WavSink sink;
+     wav_sink_begin(&sink, wav_path, 8000);
+     CHECK(sink.f != NULL, "wav sink opens");
+diff --git a/examples/savegame_demo.c b/examples/savegame_demo.c
+index b9cddd3..62da199 100644
+--- a/examples/savegame_demo.c
++++ b/examples/savegame_demo.c
+@@ -90,8 +90,8 @@ static int copy_prefix(const char *src, const char *dst, long nbytes) {
+     return ok;
+ }
+ 
+-#define SPILL_PATH "/tmp/stride_spill_demo.bin"
+-#define SAVE_PATH "/tmp/stride_save_demo.sav"
++#define SPILL_PATH "stride_spill_demo.bin"
++#define SAVE_PATH "stride_save_demo.sav"
+ 
+ int main(void) {
+     remove(SPILL_PATH);
+@@ -143,13 +143,13 @@ int main(void) {
+     check(checksums_match(), "all checksums identical after load");
+ 
+     printf("phase 3: corrupt saves rejected, world untouched\n");
+-    check(write_bytes("/tmp/stride_garbage.sav", "NOTASAVE!NOTASAVE!", 18), "garbage file written");
+-    check(copy_prefix(SAVE_PATH, "/tmp/stride_trunc.sav", 100), "truncated save written");
+-    check(voxel_stream_load("/tmp/stride_garbage.sav") == 0, "garbage save rejected");
++    check(write_bytes("stride_garbage.sav", "NOTASAVE!NOTASAVE!", 18), "garbage file written");
++    check(copy_prefix(SAVE_PATH, "stride_trunc.sav", 100), "truncated save written");
++    check(voxel_stream_load("stride_garbage.sav") == 0, "garbage save rejected");
+     check(checksums_match(), "world unchanged after garbage load attempt");
+-    check(voxel_stream_load("/tmp/stride_trunc.sav") == 0, "truncated save rejected");
++    check(voxel_stream_load("stride_trunc.sav") == 0, "truncated save rejected");
+     check(checksums_match(), "world unchanged after truncated load attempt");
+-    check(voxel_stream_load("/tmp/stride_nonexistent.sav") == 0, "missing save rejected");
++    check(voxel_stream_load("stride_nonexistent.sav") == 0, "missing save rejected");
+ 
+     printf("phase 4: spill compaction keeps only live records\n");
+     voxel_stream_spill_flush();
+diff --git a/examples/voxel_play_demo.c b/examples/voxel_play_demo.c
+index 6cb87fa..25c662b 100644
+--- a/examples/voxel_play_demo.c
++++ b/examples/voxel_play_demo.c
+@@ -383,7 +383,7 @@ int main(void) {
+     /* Save/load + versioning. */
+     check(voxel_save_version_supported(1u) == 1, "save v1 supported");
+     check(voxel_save_version_supported(999u) == 0, "future save v999 rejected");
+-    const char *save_path = "/tmp/stride_play_save.bin";
++    const char *save_path = "stride_play_save.bin";
+     check(voxel_stream_save(save_path) == 1, "world save written");
+     set_block_world(tx, ty, tz, BLOCK_STONE); /* scribble */
+     check(get_block_world(tx, ty, tz) == BLOCK_STONE, "scribble applied");
+@@ -397,10 +397,10 @@ int main(void) {
+         if (bytes && len > 12) {
+             uint32_t v999 = 999u;
+             memcpy(bytes + 8, &v999, 4); /* version field offset in SaveHeader */
+-            FILE *f = fopen("/tmp/stride_play_save_v999.bin", "wb");
++            FILE *f = fopen("stride_play_save_v999.bin", "wb");
+             check(f != NULL, "v999 fixture written");
+             if (f) { fwrite(bytes, 1, len, f); fclose(f); }
+-            check(voxel_stream_load("/tmp/stride_play_save_v999.bin") == 0,
++            check(voxel_stream_load("stride_play_save_v999.bin") == 0,
+                   "v999 save rejected");
+             check(get_block_world(tx, ty, tz) == BLOCK_AIR,
+                   "rejected load leaves world untouched");
+diff --git a/runtime/stride_runtime.h b/runtime/stride_runtime.h
+index cae4e2e..33553cb 100644
+--- a/runtime/stride_runtime.h
++++ b/runtime/stride_runtime.h
+@@ -11,6 +11,9 @@
+  */
+ #ifndef STRIDE_RUNTIME_H
+ #define STRIDE_RUNTIME_H
++#ifndef _POSIX_C_SOURCE  /* clock_gettime visibility under -std=c11 */
++#define _POSIX_C_SOURCE 200809L
++#endif
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -22,6 +25,10 @@
+ #include <X11/Xutil.h>  /* XDestroyImage */
+ #include <X11/keysym.h>
+ 
++#if defined(__MINGW32__)  /* MSYS2 libX11 declares XLookupKeySym (capital S) */
++#define XLookupKeysym XLookupKeySym
++#endif
++
+ typedef struct {
+     Display *dpy;
+     Window win;
+diff --git a/runtime/stride_voxel.h b/runtime/stride_voxel.h
+index 553172f..fa3ffbb 100644
+--- a/runtime/stride_voxel.h
++++ b/runtime/stride_voxel.h
+@@ -2645,8 +2645,10 @@ static void async_ensure_pool(void) {
+             int hw_np = 4; size_t hw_len = sizeof(hw_np);
+             (void)sysctlbyname("hw.ncpu", &hw_np, &hw_len, NULL, 0);
+             long np = hw_np;
+-#else
++#elif defined(_SC_NPROCESSORS_ONLN)
+             long np = sysconf(_SC_NPROCESSORS_ONLN);
++#else  /* other platforms (MinGW) lack the name; modest default */
++            long np = 4;
+ #endif
+             g_async_nthreads = np > 0 ? (int)np : 2;
+             if (g_async_nthreads > 8) g_async_nthreads = 8;
+diff --git a/tests/run_tests.py b/tests/run_tests.py
+index a8ad2ec..0cbe5cd 100644
+--- a/tests/run_tests.py
++++ b/tests/run_tests.py
+@@ -43,14 +43,37 @@ def check(name, cond, extra=""):
+ 
+ 
+ def _have_x11():
++    # True only if stride_runtime.h compiles AND links against libX11:
++    # headers can exist yet lack symbols we use (e.g. MSYS2 libX11).
+     try:
+-        return sh([GCC, "-fsyntax-only", "-x", "c", "-"],
+-                  input="#include <X11/Xlib.h>\n").returncode == 0
++        src = ('#include "stride_runtime.h"\n'
++               'int main(void) { StrideWindow w; '
++               'return stride_window_open(&w, 1, 1, "probe"); }\n')
++        return sh([GCC, "-x", "c", "-", "-std=c11",
++                   "-Werror=implicit-function-declaration",
++                   f"-I{ROOT / 'runtime'}",
++                   "-o", str(BUILD / "_x11_probe"), "-lX11", "-lm"],
++                  input=src).returncode == 0
+     except Exception:
+         return False
+ 
+ 
++def _have_asan():
++    # MSYS2 MinGW GCC ships no libasan/libubsan; probe instead of failing.
++    try:
++        return sh([GCC, "-fsanitize=address,undefined", "-x", "c", "-",
++                   "-o", str(BUILD / "_asan_probe")],
++                  input="int main(void) { return 0; }\n").returncode == 0
++    except Exception:
++        return False
++
++
++def _exe_exists(p):
++    return p.exists() or Path(str(p) + ".exe").exists()
++
++
+ HAVE_X11 = _have_x11()  # X11-window demos skip cleanly where unavailable
++HAVE_ASAN = _have_asan()  # ASan/UBSan cells skip where sanitizers unavailable
+ 
+ 
+ def build(src, out_name, *extra):
+@@ -571,7 +594,7 @@ if HAVE_X11:
+               p.returncode == 0 and "lib_demo_services: PASS" in p.stdout,
+               (p.stdout + p.stderr).strip()[:200])
+         check("stats line printed", "stats: calls=3" in p.stdout, p.stdout[:200])
+-        wav = Path("/tmp/stride_demo_tone.wav")
++        wav = Path("stride_demo_tone.wav")
+         ok_wav = False
+         if wav.exists():
+             data = wav.read_bytes()
+@@ -851,7 +874,7 @@ for src_nm, out_nm in [("particles.stride", "we_particles"),
+                        ("scatter.stride", "we_scatter"),
+                        ("minecraft.stride", "we_minecraft")]:
+     exe = build(src_of(src_nm), out_nm, "--werror")  # build() asserts success
+-    check(f"--werror build clean: {src_nm}", exe.exists())
++    check(f"--werror build clean: {src_nm}", _exe_exists(exe))
+ # Debug build: same checksum as plain at identical args.
+ dbg = build(src_of("particles.stride"), "dbg_particles", "--debug")
+ plain = build(src_of("particles.stride"), "plain_particles")
+@@ -878,14 +901,17 @@ def asan_case(name, gen_src, run_args, extra_gcc=None, extra_srcs=None):
+     clean = ("AddressSanitizer" not in p.stderr and "runtime error:" not in p.stderr)
+     check(f"ASan/UBSan clean: {name}", p.returncode == 0 and clean,
+           (p.stdout + p.stderr).strip()[-300:])
+-asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
+-asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
+-if HAVE_X11:
++if HAVE_ASAN:
++    asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
++    asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
++else:
++    print("  skip ASan/UBSan particles/scatter (sanitizer libs unavailable)")
++if HAVE_X11 and HAVE_ASAN:
+     asan_case("voxelplay", src_of("particles.stride"), [],
+               extra_gcc=["-lX11"],
+               extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
+ else:
+-    print("  skip (no X11 headers): ASan voxelplay")
++    print("  skip (needs X11 headers + sanitizer libs): ASan voxelplay")
+ 
+ # LLVM backend + BOLT layout (only when clang/llvm-bolt are available;
+ # stride.py finds them via $CLANG/$LLVM_BOLT or PATH).

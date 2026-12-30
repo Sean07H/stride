@@ -340,3 +340,14 @@ plain `free()` on `_aligned_malloc` buffers (real bug, Linux-masked). Round-4
 fixes: `xaligned_free` symmetry in stride.py, darwin sysctlbyname in
 stride_voxel.h, suite `HAVE_X11` probe guards + full-toolchain LLVM gating.
 Windows/macOS boxes stay unticked until rerun goes green.
+
+
+**Fourth CI run (2026-12-29): Linux GREEN again; Windows 58 passed / 11 failed;
+macOS stuck queued (runner backlog).** Windows clusters: X11 cells failed instead
+of skipping (probe only checked header existence; MSYS2 libX11 declares
+`XLookupKeySym`), MinGW lacks `_SC_NPROCESSORS_ONLN`, MSYS2 GCC has no
+libasan/libubsan, `--werror` checks false-failed on the `.exe` suffix, and
+`lib_demo_dyn` save/load failed because MinGW exes don't translate `/tmp/...`
+paths. Round-5 fixes: probe compiles `stride_runtime.h` itself (+ KeySym macro
+for MinGW), general sysconf fallback, ASan probe-and-skip, `_exe_exists`, demo
+paths made relative. Rerun pending.

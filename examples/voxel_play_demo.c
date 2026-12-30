@@ -383,7 +383,7 @@ int main(void) {
     /* Save/load + versioning. */
     check(voxel_save_version_supported(1u) == 1, "save v1 supported");
     check(voxel_save_version_supported(999u) == 0, "future save v999 rejected");
-    const char *save_path = "/tmp/stride_play_save.bin";
+    const char *save_path = "stride_play_save.bin";
     check(voxel_stream_save(save_path) == 1, "world save written");
     set_block_world(tx, ty, tz, BLOCK_STONE); /* scribble */
     check(get_block_world(tx, ty, tz) == BLOCK_STONE, "scribble applied");
@@ -397,10 +397,10 @@ int main(void) {
         if (bytes && len > 12) {
             uint32_t v999 = 999u;
             memcpy(bytes + 8, &v999, 4); /* version field offset in SaveHeader */
-            FILE *f = fopen("/tmp/stride_play_save_v999.bin", "wb");
+            FILE *f = fopen("stride_play_save_v999.bin", "wb");
             check(f != NULL, "v999 fixture written");
             if (f) { fwrite(bytes, 1, len, f); fclose(f); }
-            check(voxel_stream_load("/tmp/stride_play_save_v999.bin") == 0,
+            check(voxel_stream_load("stride_play_save_v999.bin") == 0,
                   "v999 save rejected");
             check(get_block_world(tx, ty, tz) == BLOCK_AIR,
                   "rejected load leaves world untouched");

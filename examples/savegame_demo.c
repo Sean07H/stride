@@ -90,8 +90,8 @@ static int copy_prefix(const char *src, const char *dst, long nbytes) {
     return ok;
 }
 
-#define SPILL_PATH "/tmp/stride_spill_demo.bin"
-#define SAVE_PATH "/tmp/stride_save_demo.sav"
+#define SPILL_PATH "stride_spill_demo.bin"
+#define SAVE_PATH "stride_save_demo.sav"
 
 int main(void) {
     remove(SPILL_PATH);
@@ -143,13 +143,13 @@ int main(void) {
     check(checksums_match(), "all checksums identical after load");
 
     printf("phase 3: corrupt saves rejected, world untouched\n");
-    check(write_bytes("/tmp/stride_garbage.sav", "NOTASAVE!NOTASAVE!", 18), "garbage file written");
-    check(copy_prefix(SAVE_PATH, "/tmp/stride_trunc.sav", 100), "truncated save written");
-    check(voxel_stream_load("/tmp/stride_garbage.sav") == 0, "garbage save rejected");
+    check(write_bytes("stride_garbage.sav", "NOTASAVE!NOTASAVE!", 18), "garbage file written");
+    check(copy_prefix(SAVE_PATH, "stride_trunc.sav", 100), "truncated save written");
+    check(voxel_stream_load("stride_garbage.sav") == 0, "garbage save rejected");
     check(checksums_match(), "world unchanged after garbage load attempt");
-    check(voxel_stream_load("/tmp/stride_trunc.sav") == 0, "truncated save rejected");
+    check(voxel_stream_load("stride_trunc.sav") == 0, "truncated save rejected");
     check(checksums_match(), "world unchanged after truncated load attempt");
-    check(voxel_stream_load("/tmp/stride_nonexistent.sav") == 0, "missing save rejected");
+    check(voxel_stream_load("stride_nonexistent.sav") == 0, "missing save rejected");
 
     printf("phase 4: spill compaction keeps only live records\n");
     voxel_stream_spill_flush();

@@ -53,16 +53,16 @@ int main(void) {
     /* Save/load round-trip with scribbling in between. */
     float snap[16];
     for (size_t i = 0; i < 16; i++) snap[i] = stride_Enemy_x_at(i);
-    CHECK(stride_Enemy_save("/tmp/dyn_demo_enemy.bin") == 0, "enemy save");
+    CHECK(stride_Enemy_save("dyn_demo_enemy.bin") == 0, "enemy save");
     stride_Enemy_x_set(0, -1.0);
     stride_Enemy_remove(0);
-    CHECK(stride_Enemy_load("/tmp/dyn_demo_enemy.bin") == 0, "enemy load");
+    CHECK(stride_Enemy_load("dyn_demo_enemy.bin") == 0, "enemy load");
     CHECK(stride_Enemy_count() == 255, "enemy count restored by load");
     int snap_ok = 1;
     for (size_t i = 0; i < 16; i++)
         if (stride_Enemy_x_at(i) != snap[i]) snap_ok = 0;
     CHECK(snap_ok, "enemy fields restored by load");
-    CHECK(stride_Enemy_load("/tmp/dyn_demo_enemy.bin.missing") != 0,
+    CHECK(stride_Enemy_load("dyn_demo_enemy.bin.missing") != 0,
           "load of missing file rejected");
 
     /* Bullet pool: spawn, step, kill an enemy (relink), compact. */

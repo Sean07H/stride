@@ -11,6 +11,9 @@
  */
 #ifndef STRIDE_RUNTIME_H
 #define STRIDE_RUNTIME_H
+#ifndef _POSIX_C_SOURCE  /* clock_gettime visibility under -std=c11 */
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +24,10 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>  /* XDestroyImage */
 #include <X11/keysym.h>
+
+#if defined(__MINGW32__)  /* MSYS2 libX11 declares XLookupKeySym (capital S) */
+#define XLookupKeysym XLookupKeySym
+#endif
 
 typedef struct {
     Display *dpy;

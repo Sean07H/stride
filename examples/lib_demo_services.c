@@ -109,7 +109,7 @@ int main(void) {
           "stats reset zeroes");
 
     /* ---- asset loaders ---- */
-    const char *csv_path = "/tmp/stride_demo_assets.csv";
+    const char *csv_path = "stride_demo_assets.csv";
     FILE *f = fopen(csv_path, "w");
     CHECK(f != NULL, "write csv fixture");
     if (f) { fputs("1.5, -2.25, 3\n4,5.5\n", f); fclose(f); }
@@ -124,14 +124,14 @@ int main(void) {
               fabs(vals[4] - 5.5) < 1e-9, "csv values correct");
     }
     free(text);
-    CHECK(stride_read_text("/tmp/stride_demo_missing_xyz.txt") == NULL,
+    CHECK(stride_read_text("stride_demo_missing_xyz.txt") == NULL,
           "missing file -> NULL");
     double dummy[4];
     CHECK(stride_parse_csv("not a number", dummy, 4) == -1,
           "non-numeric csv -> -1");
 
     /* ---- audio hook: tone -> WAV sink through the callback ---- */
-    const char *wav_path = "/tmp/stride_demo_tone.wav";
+    const char *wav_path = "stride_demo_tone.wav";
     WavSink sink;
     wav_sink_begin(&sink, wav_path, 8000);
     CHECK(sink.f != NULL, "wav sink opens");

@@ -43,14 +43,37 @@ def check(name, cond, extra=""):
 
 
 def _have_x11():
+    # True only if stride_runtime.h compiles AND links against libX11:
+    # headers can exist yet lack symbols we use (e.g. MSYS2 libX11).
     try:
-        return sh([GCC, "-fsyntax-only", "-x", "c", "-"],
-                  input="#include <X11/Xlib.h>\n").returncode == 0
+        src = ('#include "stride_runtime.h"\n'
+               'int main(void) { StrideWindow w; '
+               'return stride_window_open(&w, 1, 1, "probe"); }\n')
+        return sh([GCC, "-x", "c", "-", "-std=c11",
+                   "-Werror=implicit-function-declaration",
+                   f"-I{ROOT / 'runtime'}",
+                   "-o", str(BUILD / "_x11_probe"), "-lX11", "-lm"],
+                  input=src).returncode == 0
     except Exception:
         return False
 
 
+def _have_asan():
+    # MSYS2 MinGW GCC ships no libasan/libubsan; probe instead of failing.
+    try:
+        return sh([GCC, "-fsanitize=address,undefined", "-x", "c", "-",
+                   "-o", str(BUILD / "_asan_probe")],
+                  input="int main(void) { return 0; }\n").returncode == 0
+    except Exception:
+        return False
+
+
+def _exe_exists(p):
+    return p.exists() or Path(str(p) + ".exe").exists()
+
+
 HAVE_X11 = _have_x11()  # X11-window demos skip cleanly where unavailable
+HAVE_ASAN = _have_asan()  # ASan/UBSan cells skip where sanitizers unavailable
 
 
 def build(src, out_name, *extra):
@@ -571,7 +594,7 @@ if HAVE_X11:
               p.returncode == 0 and "lib_demo_services: PASS" in p.stdout,
               (p.stdout + p.stderr).strip()[:200])
         check("stats line printed", "stats: calls=3" in p.stdout, p.stdout[:200])
-        wav = Path("/tmp/stride_demo_tone.wav")
+        wav = Path("stride_demo_tone.wav")
         ok_wav = False
         if wav.exists():
             data = wav.read_bytes()
@@ -851,7 +874,7 @@ for src_nm, out_nm in [("particles.stride", "we_particles"),
                        ("scatter.stride", "we_scatter"),
                        ("minecraft.stride", "we_minecraft")]:
     exe = build(src_of(src_nm), out_nm, "--werror")  # build() asserts success
-    check(f"--werror build clean: {src_nm}", exe.exists())
+    check(f"--werror build clean: {src_nm}", _exe_exists(exe))
 # Debug build: same checksum as plain at identical args.
 dbg = build(src_of("particles.stride"), "dbg_particles", "--debug")
 plain = build(src_of("particles.stride"), "plain_particles")
@@ -878,14 +901,17 @@ def asan_case(name, gen_src, run_args, extra_gcc=None, extra_srcs=None):
     clean = ("AddressSanitizer" not in p.stderr and "runtime error:" not in p.stderr)
     check(f"ASan/UBSan clean: {name}", p.returncode == 0 and clean,
           (p.stdout + p.stderr).strip()[-300:])
-asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
-asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
-if HAVE_X11:
+if HAVE_ASAN:
+    asan_case("particles", src_of("particles.stride"), ["--count", "100000", "--iters", "5"])
+    asan_case("scatter", src_of("scatter.stride"), ["--count", "10000", "--iters", "3"])
+else:
+    print("  skip ASan/UBSan particles/scatter (sanitizer libs unavailable)")
+if HAVE_X11 and HAVE_ASAN:
     asan_case("voxelplay", src_of("particles.stride"), [],
               extra_gcc=["-lX11"],
               extra_srcs=[str(ROOT / "examples" / "voxel_play_demo.c"), str(BUILD / "dyn_lib")])
 else:
-    print("  skip (no X11 headers): ASan voxelplay")
+    print("  skip (needs X11 headers + sanitizer libs): ASan voxelplay")
 
 # LLVM backend + BOLT layout (only when clang/llvm-bolt are available;
 # stride.py finds them via $CLANG/$LLVM_BOLT or PATH).

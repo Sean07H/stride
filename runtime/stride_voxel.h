@@ -2645,8 +2645,10 @@ static void async_ensure_pool(void) {
             int hw_np = 4; size_t hw_len = sizeof(hw_np);
             (void)sysctlbyname("hw.ncpu", &hw_np, &hw_len, NULL, 0);
             long np = hw_np;
-#else
+#elif defined(_SC_NPROCESSORS_ONLN)
             long np = sysconf(_SC_NPROCESSORS_ONLN);
+#else  /* other platforms (MinGW) lack the name; modest default */
+            long np = 4;
 #endif
             g_async_nthreads = np > 0 ? (int)np : 2;
             if (g_async_nthreads > 8) g_async_nthreads = 8;
